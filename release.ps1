@@ -7,6 +7,9 @@ Set-Location $PSScriptRoot
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 if (git status --porcelain) { throw "Commit your changes first." }
 
+# Compiled programs remember source folder paths, which include your Windows user
+# name. Replace that part before anything is built for other people.
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 cargo test --release
 if ($LASTEXITCODE) { throw "Tests failed." }
 cargo build --release
