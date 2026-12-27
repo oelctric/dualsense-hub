@@ -1,0 +1,1245 @@
+//! Finds every controller, gives each a player number, and runs one loop per
+//! controller: read it, drive Windows features, write back.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::f32::consts::PI;
+use std::ffi::CString;
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+use crate::games;
+use crate::update;
+use crate::audio::{self, SoundHaptics};
+use crate::bt_audio;
+use crate::config::{Config, AUTO_DOTS};
+use crate::device::{self, DualSense, Found};
+use crate::dsx::{self, Override};
+use crate::protocol::{self as p, Output, State};
+use crate::system::{self, GyroMouse, HidHide, TouchMouse, XboxBridge};
+
+pub const INPUTS: [&str; 25] = [
+    "cross", "circle", "square", "triangle", "dpad_up", "dpad_right", "dpad_down", "dpad_left",
+    "l1", "r1", "l2_full", "r2_full", "l3", "r3", "left_stick_circle", "right_stick_circle",
+    "create", "options", "ps", "mute", "touchpad", "touch_one", "touch_two", "gyro", "shake",
+];
+
+/// Windows allows four Xbox-style pads, and a PS5 colours four players.
+pub const PLAYERS: usize = 4;
+
+/// The light bar colours a PS5 hands out: blue, red, green, pink.
+pub const PLAYER_COLOURS: [[u8; 3]; PLAYERS] = [[0, 50, 255], [255, 20, 20], [20, 255, 60], [255, 30, 160]];
+
+/// Error list entries that belong to no particular controller.
+pub const APP: usize = PLAYERS;
+
+/// One connected controller, as the other threads see it.
+#[derive(Default)]
+pub struct Pad {
+    path: CString,
+    container: Option<String>,
+    mac: String,
+    bluetooth: bool,
+    pub state: Option<State>,
+    pub info: Value,
+    pub muted: bool,
+    pub xbox_on: bool,
+    pub haptics_ms: f32,
+    /// The light bar colour last sent to the controller.
+    pub lightbar: [u8; 3],
+}
+
+/// Everything the panel and the other threads can see.
+#[derive(Default)]
+pub struct Live {
+    /// Index is the player number, counting from 0.
+    pub pads: [Option<Pad>; PLAYERS],
+    pub errors: BTreeMap<(usize, &'static str), String>,
+    pub seen: BTreeSet<&'static str>,
+    pub hidden: bool,
+    pub dsx_on: bool,
+    pub autostart: bool,
+}
+
+/// A copy of everything the window draws, for the selected controller.
+pub struct View {
+    pub cfg: Config,
+    /// The selected player, and (player, battery %) of every controller.
+    pub player: usize,
+    pub players: Vec<(usize, u8)>,
+    pub state: Option<State>,
+    pub model: String,
+    pub link: String,
+    pub firmware: String,
+    pub muted: bool,
+    pub errors: Vec<String>,
+    pub seen: BTreeSet<&'static str>,
+    pub busy: bool,
+    pub xbox_on: bool,
+    pub hidden: bool,
+    pub hands_off: bool,
+    pub update: update::State,
+    /// The game that switched hands off on by itself.
+    pub ps5_game: Option<String>,
+    pub dsx_on: bool,
+    pub dsx_active: bool,
+    pub mods: Vec<&'static str>,
+    pub haptics_ms: f32,
+    pub autostart: bool,
+    pub lightbar: [u8; 3],
+    /// How many player dots are lit.
+    pub dots: u8,
+}
+
+impl View {
+    /// Everything that changes rarely, as one comparable line.
+    pub fn summary(&self) -> String {
+        let battery = self.state.map(|s| (s.battery, s.charge, s.headphones, s.headset_mic, self.muted));
+        format!(
+            "{:?}|{}{:?}|{}|{:?}|{:?}|{:?}|{}{}{}{}{}{}|{:?}|{:?}|{}{:?}{:?}",
+            battery, self.player, self.players, self.link, self.errors, self.seen, self.mods, self.busy,
+            self.xbox_on, self.hidden, self.dsx_on, self.dsx_active, self.autostart, self.haptics_ms,
+            serde_json::to_string(&self.cfg),
+            self.hands_off, self.ps5_game, self.update
+        )
+    }
+}
+
+/// An event that wakes the window when the controller visibly changes.
+#[derive(Clone, Copy)]
+pub struct Wake(pub isize);
+
+impl Wake {
+    fn new() -> Wake {
+        Wake(unsafe { CreateEventW(None, false, false, None) }.map_or(0, |h| h.0 as isize))
+    }
+    pub fn handle(self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+    pub fn signal(self) {
+        unsafe {
+            let _ = SetEvent(self.handle());
+        }
+    }
+}
+
+/// Worth a redraw? Ignores the jitter of resting sticks and sensors.
+fn differs(a: &State, b: &State) -> bool {
+    let near = |x: u8, y: u8| x.abs_diff(y) < 2;
+    a.buttons != b.buttons
+        || a.l2 != b.l2
+        || a.r2 != b.r2
+        || !(near(a.lx, b.lx) && near(a.ly, b.ly) && near(a.rx, b.rx) && near(a.ry, b.ry))
+        || a.touches != b.touches
+        || a.gyro.iter().zip(b.gyro).any(|(x, y)| (x - y).abs() > 4.0)
+        || a.accel.iter().zip(b.accel).any(|(x, y)| (x - y).abs() > 0.06)
+        || (a.battery, a.charge, a.headphones) != (b.battery, b.charge, b.headphones)
+}
+
+#[derive(Default, Clone, Copy)]
+struct TestOutput {
+    player: usize,
+    rumble: Option<(u8, u8)>,
+    lightbar: Option<[u8; 3]>,
+    fade: u8,
+}
+
+pub struct Shared {
+    pub folder: PathBuf,
+    cfg: Mutex<Config>,
+    pub live: Mutex<Live>,
+    over: Mutex<[Override; PLAYERS]>,
+    test: Mutex<TestOutput>,
+    busy: Mutex<Option<&'static str>>,
+    last_mod: Mutex<Option<Instant>>,
+    /// The mod's UDP port, and whether it has been seen staying open.
+    mod_port: Mutex<Option<(u16, bool)>>,
+    /// Counts "Start over" presses, so every controller loop forgets its progress.
+    checklist_round: AtomicU32,
+    /// The player the window is showing.
+    selected: AtomicUsize,
+    pub update: Mutex<update::State>,
+    /// The version already mentioned by the clock.
+    announced: Mutex<String>,
+    /// The running game that drives the controller itself, if any.
+    ps5_game: Mutex<Option<String>>,
+    /// Paths of the controllers Windows currently lists.
+    present: Mutex<Vec<CString>>,
+    pub running: AtomicBool,
+    pub stopped: AtomicBool,
+    pub wake: Wake,
+    /// What the window was last woken for.
+    shown: Mutex<Option<State>>,
+}
+
+/// A panicked thread must not take the whole app down with a poisoned lock.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player to show: the chosen one if connected, otherwise the first that is.
+fn shown_player(connected: &[bool; PLAYERS], chosen: usize) -> usize {
+    if connected.get(chosen) == Some(&true) {
+        chosen
+    } else {
+        connected.iter().position(|&c| c).unwrap_or(0)
+    }
+}
+
+fn player_dots(cfg: &Config, player: usize) -> u8 {
+    if cfg.player_leds >= AUTO_DOTS {
+        player as u8 + 1
+    } else {
+        cfg.player_leds
+    }
+}
+
+impl Shared {
+    pub fn new(folder: PathBuf) -> Arc<Shared> {
+        let read = |name: &str| -> Value {
+            std::fs::read(folder.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        };
+        let cfg = Config::default().updated(&read("config.json"));
+        let seen = read("inputs_tested.json")
+            .as_array()
+            .map(|a| INPUTS.into_iter().filter(|i| a.iter().any(|v| v == i)).collect())
+            .unwrap_or_default();
+        let live = Live { seen, autostart: system::autostart_enabled(), ..Default::default() };
+        Arc::new(Shared {
+            folder,
+            cfg: Mutex::new(cfg),
+            live: Mutex::new(live),
+            over: Default::default(),
+            test: Default::default(),
+            busy: Default::default(),
+            last_mod: Default::default(),
+            mod_port: Default::default(),
+            checklist_round: Default::default(),
+            selected: Default::default(),
+            update: Default::default(),
+            announced: Default::default(),
+            ps5_game: Default::default(),
+            present: Default::default(),
+            running: AtomicBool::new(true),
+            stopped: Default::default(),
+            wake: Wake::new(),
+            shown: Default::default(),
+        })
+    }
+
+    pub fn config(&self) -> Config {
+        lock(&self.cfg).clone()
+    }
+
+    /// Sending nothing: switched by hand, or a game with its own PS5 support is running.
+    pub fn hands_off(&self, cfg: &Config) -> bool {
+        cfg.release || (cfg.auto_release && lock(&self.ps5_game).is_some())
+    }
+
+    fn watch_games(&self) {
+        let mut watcher = games::Watcher::default();
+        while self.running.load(Ordering::Relaxed) {
+            let game = watcher.look();
+            let mut now = lock(&self.ps5_game);
+            if *now != game {
+                *now = game;
+                self.wake.signal();
+            }
+            drop(now);
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn set_update(&self, state: update::State) {
+        *lock(&self.update) = state;
+        self.wake.signal();
+    }
+
+    /// Ask GitHub, on a thread of its own, whether a newer version is out.
+    pub fn check_for_update(self: &Arc<Self>) {
+        {
+            let mut state = lock(&self.update);
+            if matches!(*state, update::State::Checking | update::State::Downloading(_)) {
+                return;
+            }
+            // A release already found stays on screen while we look again.
+            if !matches!(*state, update::State::Available(_)) {
+                *state = update::State::Checking;
+            }
+        }
+        self.wake.signal();
+        let shared = self.clone();
+        thread::spawn(move || {
+            shared.set_update(match update::check() {
+                Ok(Some(release)) => update::State::Available(release),
+                Ok(None) => update::State::UpToDate,
+                Err(e) => update::State::Failed(e),
+            })
+        });
+    }
+
+    pub fn install_update(self: &Arc<Self>) {
+        let release = {
+            let mut state = lock(&self.update);
+            let update::State::Available(release) = state.clone() else { return };
+            *state = update::State::Downloading(release.clone());
+            release
+        };
+        self.wake.signal();
+        let shared = self.clone();
+        thread::spawn(move || {
+            if let Err(e) = update::download(&release).and_then(|file| update::install(&file)) {
+                shared.set_update(update::State::Failed(e));
+            }
+        });
+    }
+
+    /// A newly found version, the first time it is asked about.
+    pub fn version_to_announce(&self) -> Option<String> {
+        let update::State::Available(release) = &*lock(&self.update) else { return None };
+        let mut announced = lock(&self.announced);
+        (*announced != release.version).then(|| {
+            announced.clone_from(&release.version);
+            release.version.clone()
+        })
+    }
+
+    /// Look shortly after starting, then every few hours.
+    fn watch_updates(self: Arc<Self>) {
+        let mut next = Instant::now() + Duration::from_secs(3);
+        while self.running.load(Ordering::Relaxed) {
+            if Instant::now() >= next && self.config().check_updates {
+                self.check_for_update();
+                next = Instant::now() + Duration::from_secs(4 * 3600);
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn update_config(&self, changes: &Value) {
+        let mut cfg = lock(&self.cfg);
+        *cfg = cfg.updated(changes);
+        // A manual change wins over whatever a game mod set earlier.
+        let has = |k: &str| changes.get(k).is_some();
+        for over in lock(&self.over).iter_mut() {
+            if has("l2") {
+                over.l2 = None;
+            }
+            if has("r2") {
+                over.r2 = None;
+            }
+            if has("lightbar") || has("lightbar_mode") {
+                over.lightbar = None;
+            }
+            if has("player_leds") {
+                over.player_leds = None;
+            }
+        }
+    }
+
+    pub fn save_config(&self) {
+        let text = serde_json::to_string_pretty(&*lock(&self.cfg)).unwrap_or_default();
+        let _ = std::fs::write(self.folder.join("config.json"), text);
+    }
+
+    pub fn clear_mods(&self) {
+        *lock(&self.over) = Default::default();
+    }
+
+    pub fn reset_checklist(&self) {
+        lock(&self.live).seen.clear();
+        let _ = std::fs::remove_file(self.folder.join("inputs_tested.json"));
+        self.checklist_round.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Choose which controller the window shows and the tests use.
+    pub fn select(&self, player: usize) {
+        self.selected.store(player, Ordering::Relaxed);
+        *lock(&self.shown) = None;
+    }
+
+    pub fn view(&self) -> View {
+        let cfg = self.config();
+        let busy = lock(&self.busy).is_some();
+        let dsx_active = lock(&self.last_mod).is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+        let live = lock(&self.live);
+        let connected = live.pads.each_ref().map(|p| p.as_ref().is_some_and(|p| p.state.is_some()));
+        let player = shown_player(&connected, self.selected.load(Ordering::Relaxed));
+        let mods = lock(&self.over)[player].names();
+        let pad = live.pads[player].as_ref();
+        let players: Vec<(usize, u8)> = live
+            .pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| Some((i, p.as_ref()?.state?.battery)))
+            .collect();
+        let text = |key: &str| pad.and_then(|p| p.info[key].as_str()).unwrap_or_default().to_string();
+        let state = pad.and_then(|p| p.state);
+        let lightbar = match pad {
+            Some(p) if state.is_some() && !self.hands_off(&cfg) => p.lightbar,
+            _ if cfg.lightbar_mode == "player" => PLAYER_COLOURS[player],
+            _ => cfg.lightbar,
+        };
+        View {
+            player,
+            state,
+            model: text("model"),
+            link: text("link"),
+            firmware: text("update_version"),
+            muted: pad.is_some_and(|p| p.muted),
+            // "No controller" is already plain from the sidebar, so it gets no banner.
+            errors: live
+                .errors
+                .iter()
+                .filter(|(_, v)| !v.starts_with("No DualSense"))
+                .map(|(&(who, what), v)| match who {
+                    APP => format!("{what}: {v}"),
+                    _ if players.len() > 1 => format!("Player {} {what}: {v}", who + 1),
+                    _ => format!("{what}: {v}"),
+                })
+                .collect(),
+            players,
+            seen: live.seen.clone(),
+            busy,
+            xbox_on: pad.is_some_and(|p| p.xbox_on),
+            hidden: live.hidden,
+            hands_off: self.hands_off(&cfg),
+            update: lock(&self.update).clone(),
+            ps5_game: cfg.auto_release.then(|| lock(&self.ps5_game).clone()).flatten(),
+            dsx_on: live.dsx_on,
+            dsx_active,
+            mods,
+            haptics_ms: pad.map_or(0.0, |p| p.haptics_ms),
+            autostart: live.autostart,
+            lightbar,
+            dots: player_dots(&cfg, player),
+            cfg,
+        }
+    }
+
+    fn error(&self, who: usize, what: &'static str, message: Option<String>) {
+        let mut live = lock(&self.live);
+        match message {
+            Some(m) => live.errors.insert((who, what), m),
+            None => live.errors.remove(&(who, what)),
+        };
+    }
+
+    fn failed(&self, who: usize, what: &'static str) -> bool {
+        lock(&self.live).errors.contains_key(&(who, what))
+    }
+
+    /// Change one controller's entry, if it is still there.
+    fn pad(&self, player: usize, change: impl FnOnce(&mut Pad)) {
+        if let Some(pad) = lock(&self.live).pads[player].as_mut() {
+            change(pad);
+        }
+    }
+
+    /// Store the latest input and wake the window if it looks different.
+    fn publish(&self, player: usize, state: State) {
+        let (first, watched) = {
+            let mut live = lock(&self.live);
+            let connected = live.pads.each_ref().map(|p| p.as_ref().is_some_and(|p| p.state.is_some()));
+            let watched = shown_player(&connected, self.selected.load(Ordering::Relaxed)) == player;
+            let Some(pad) = live.pads[player].as_mut() else { return };
+            (pad.state.replace(state).is_none(), watched)
+        };
+        if first {
+            self.wake.signal();
+        } else if watched {
+            let mut shown = lock(&self.shown);
+            if shown.as_ref().is_none_or(|old| differs(old, &state)) {
+                *shown = Some(state);
+                self.wake.signal();
+            }
+        }
+    }
+
+    /// Answer DSX mods on UDP until the flag drops.
+    fn serve_mods(self: Arc<Self>, socket: UdpSocket, running: Arc<AtomicBool>) {
+        let mut buf = vec![0u8; 65535];
+        while running.load(Ordering::Relaxed) {
+            let Ok((n, sender)) = socket.recv_from(&mut buf) else { continue };
+            let data = buf[..n].strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf[..n]);
+            let Ok(packet) = serde_json::from_slice::<Value>(data) else { continue };
+            dsx::apply(&packet, &mut *lock(&self.over));
+            {
+                let mut mod_port = lock(&self.mod_port);
+                if mod_port.map(|m| m.0) != Some(sender.port()) {
+                    *mod_port = Some((sender.port(), false));
+                }
+            }
+            *lock(&self.last_mod) = Some(Instant::now());
+            let battery = lock(&self.live).pads.iter().flatten().find_map(|p| p.state.map(|s| s.battery));
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let reply = json!({
+                "Status": "DSX Received UDP Instructions", "TimeReceived": now,
+                "isControllerConnected": battery.is_some(), "BatteryLevel": battery.unwrap_or(0),
+            });
+            let _ = socket.send_to(reply.to_string().as_bytes(), sender);
+        }
+    }
+
+    /// When the game with the mod closes, give back the user's own settings.
+    /// A mod that opens a new socket for every message never counts as open,
+    /// so it is left alone.
+    fn release_closed_mod(&self) {
+        let mut mod_port = lock(&self.mod_port);
+        match *mod_port {
+            Some((port, _)) if dsx::port_in_use(port) => *mod_port = Some((port, true)),
+            Some((_, true)) => {
+                *mod_port = None;
+                self.clear_mods();
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------- tests ----
+
+    pub fn start_test(self: &Arc<Self>, name: &str, player: usize) -> bool {
+        let Some(name) = ["rumble", "haptics", "speaker", "mic", "lights", "fade"].into_iter().find(|n| *n == name)
+        else {
+            return false;
+        };
+        let haptics_on = {
+            let live = lock(&self.live);
+            let Some(pad) = live.pads.get(player).and_then(Option::as_ref) else { return false };
+            if pad.state.is_none() || self.hands_off(&self.config()) {
+                return false;
+            }
+            live.pads.iter().flatten().any(|p| p.haptics_ms > 0.0)
+        };
+        {
+            let mut busy = lock(&self.busy);
+            if busy.is_some() {
+                return false;
+            }
+            *busy = Some(name);
+        }
+        let shared = self.clone();
+        thread::spawn(move || {
+            // Audio tests need the sound card to themselves; the players let go of it.
+            if haptics_on && matches!(name, "haptics" | "speaker" | "mic") {
+                thread::sleep(Duration::from_millis(400));
+            }
+            let result = shared.run_test(name, player);
+            shared.error(APP, "test", result.err().map(|e| format!("{name}: {e}")));
+            *lock(&shared.test) = TestOutput::default();
+            *lock(&shared.busy) = None;
+        });
+        true
+    }
+
+    fn run_test(&self, name: &str, player: usize) -> Result<(), String> {
+        let pause = |ms| thread::sleep(Duration::from_millis(ms));
+        let (wireless, headphones, path, container) = {
+            let live = lock(&self.live);
+            let Some(pad) = live.pads[player].as_ref() else { return Err("the controller left".into()) };
+            let headphones = pad.state.is_some_and(|s| s.headphones);
+            (pad.bluetooth, headphones, pad.path.clone(), pad.container.clone())
+        };
+        // Over USB the sound card plays it; over Bluetooth it goes in HID reports.
+        let play = |samples: &[[f32; 4]]| {
+            if wireless {
+                bt_audio::play_on(Some(&path), samples, headphones)
+            } else {
+                audio::play_on(container.as_deref(), samples)
+            }
+        };
+        let show = |output: TestOutput| *lock(&self.test) = TestOutput { player, ..output };
+        match name {
+            "rumble" => {
+                for rumble in [(200, 0), (0, 0), (0, 200), (0, 0)] {
+                    show(TestOutput { rumble: Some(rumble), ..Default::default() });
+                    pause(600);
+                }
+            }
+            "lights" => {
+                for colour in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]] {
+                    show(TestOutput { lightbar: Some(colour), ..Default::default() });
+                    pause(500);
+                }
+            }
+            "fade" => {
+                for animation in [2, 1] {
+                    show(TestOutput { fade: animation, ..Default::default() });
+                    pause(1500);
+                }
+            }
+            "haptics" => {
+                play(&[2, 3, 2, 3].map(|c| audio::tone(90.0, 0.35, &[c], 1.0)).concat())?;
+            }
+            "speaker" => {
+                play(&[523.0, 659.0, 784.0].map(|f| audio::tone(f, 0.25, &[0, 1], 0.5)).concat())?;
+            }
+            "mic" => {
+                // Record three seconds, then play it back. Nothing is saved.
+                let clip = if wireless {
+                    bt_audio::record_on(Some(&path), 3.0, || {})?
+                } else {
+                    audio::record_on(container.as_deref(), 3.0, || {})?
+                };
+                let peak = clip.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let gain = (0.8 / peak.max(1e-6)).min(8.0);
+                let frames: Vec<[f32; 4]> = clip.iter().map(|v| [v * gain, v * gain, 0.0, 0.0]).collect();
+                play(&frames)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ player ----
+
+/// The loop behind one controller, running on its own thread.
+struct Player {
+    shared: Arc<Shared>,
+    number: usize,
+    stop: Arc<AtomicBool>,
+    pad: DualSense,
+    path: CString,
+    container: Option<String>,
+    xbox: Option<XboxBridge>,
+    /// Whether each gun-click trigger (L2, R2) has given way.
+    fired: [bool; 2],
+    rumble: Arc<AtomicU32>,
+    haptics: Option<SoundHaptics>,
+    haptics_retry: Instant,
+    touch: TouchMouse,
+    gyro: GyroMouse,
+    sectors: [u8; 2],
+    round: u32,
+    started: Instant,
+}
+
+impl Player {
+    fn error(&self, what: &'static str, message: Option<String>) {
+        self.shared.error(self.number, what, message);
+    }
+
+    /// Start or stop the optional parts to match the settings.
+    fn apply_features(&mut self) {
+        let cfg = self.shared.config();
+        let active = !self.shared.hands_off(&cfg);
+
+        if active && cfg.xbox {
+            if self.xbox.is_none() && !self.shared.failed(self.number, "xbox") {
+                match XboxBridge::start(self.rumble.clone()) {
+                    Ok(x) => self.xbox = Some(x),
+                    Err(e) => self.error("xbox", Some(e)),
+                }
+            }
+        } else {
+            self.xbox = None; // dropping it unplugs the virtual pad
+            self.rumble.store(0, Ordering::Relaxed);
+            self.error("xbox", None);
+        }
+
+        self.apply_haptics(&cfg, active);
+        let xbox_on = self.xbox.is_some();
+        self.shared.pad(self.number, |pad| pad.xbox_on = xbox_on);
+    }
+
+    fn apply_haptics(&mut self, cfg: &Config, active: bool) {
+        let audio_test = matches!(*lock(&self.shared.busy), Some("haptics" | "speaker" | "mic"));
+        let bluetooth = self.pad.bluetooth;
+        let route = audio::Route {
+            bluetooth,
+            haptics: cfg.sound_haptics,
+            speaker: bluetooth && cfg.bt_speaker,
+            exclusive: cfg.audio_exclusive,
+        };
+        let wanted = active && !audio_test && (route.haptics || route.speaker);
+        if self.haptics.as_ref().is_some_and(|h| h.route != route) {
+            self.haptics = None; // a setting changed: reopen with the new one
+        }
+        if let Some(why) = self.haptics.as_ref().and_then(SoundHaptics::failed) {
+            // Usually the default speakers changed: reopen on the new ones.
+            self.haptics = None;
+            self.error("haptics", (!why.contains("changed")).then_some(why));
+            self.haptics_retry = Instant::now() + Duration::from_secs(1);
+        }
+        if !wanted {
+            self.haptics = None;
+            if !route.haptics && !route.speaker {
+                self.error("haptics", None);
+            }
+        } else if self.haptics.is_none() && Instant::now() >= self.haptics_retry {
+            let target = audio::Target { path: self.path.clone(), container: self.container.clone() };
+            match SoundHaptics::start(cfg.haptics_gain, route, target) {
+                Ok(h) => {
+                    self.haptics = Some(h);
+                    self.error("haptics", None);
+                }
+                Err(e) => {
+                    self.error("haptics", Some(e));
+                    self.haptics_retry = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+        let mut live = lock(&self.shared.live);
+        if let Some(pad) = live.pads[self.number].as_mut() {
+            pad.haptics_ms = match &self.haptics {
+                Some(h) => {
+                    h.set_gain(cfg.haptics_gain);
+                    h.set_headphones(pad.state.is_some_and(|s| s.headphones));
+                    h.period_ms
+                }
+                None => 0.0,
+            };
+        }
+    }
+
+    fn lightbar(&self, cfg: &Config, over: &Override, state: &State) -> [u8; 3] {
+        if let Some(c) = over.lightbar {
+            return c;
+        }
+        let t = self.started.elapsed().as_secs_f32();
+        if state.charge == "discharging" && state.battery <= 15 {
+            return [(255.0 * (0.25 + 0.75 * (t * 3.0).sin().abs())) as u8, 0, 0];
+        }
+        match cfg.lightbar_mode.as_str() {
+            "player" => PLAYER_COLOURS[self.number],
+            "off" => [0, 0, 0],
+            "battery" if state.battery > 50 => [0, 160, 40],
+            "battery" if state.battery > 20 => [170, 110, 0],
+            "battery" => [200, 0, 0],
+            "rainbow" => [0.0, 1.0, 2.0].map(|k: f32| {
+                // three sine waves a third of a turn apart
+                (100.0 + 100.0 * (t / 8.0 * 2.0 * PI - k * 2.0 * PI / 3.0).cos()) as u8
+            }),
+            _ => cfg.lightbar,
+        }
+    }
+
+    fn dot_mask(&self, cfg: &Config) -> u8 {
+        p::PLAYER_LEDS[player_dots(cfg, self.number).min(5) as usize]
+    }
+
+    fn build_output(&self, cfg: &Config, state: &State, muted: bool) -> Output {
+        let over = lock(&self.shared.over)[self.number];
+        let test = *lock(&self.shared.test);
+        let test = if test.player == self.number { test } else { TestOutput::default() };
+        let rumble = self.rumble.load(Ordering::Relaxed);
+        let scale = |v: u32| (v as f32 * cfg.rumble_strength).min(255.0) as u8;
+        let (left, right) = test.rumble.unwrap_or((scale(rumble >> 8), scale(rumble & 0xFF)));
+        let audio = (cfg.audio_route != "leave").then(|| {
+            let v = cfg.speaker_volume as u32;
+            p::Audio {
+                speaker: match cfg.audio_route.as_str() {
+                    "speaker" => true,
+                    "headphones" => false,
+                    _ => !state.headphones,
+                },
+                speaker_volume: if v == 0 { 0 } else { (0x3D + v * (0x64 - 0x3D) / 100) as u8 },
+                headphone_volume: (cfg.headphone_volume as u32 * 127 / 100) as u8,
+                mic_volume: (cfg.mic_volume as u32 * 64 / 100) as u8,
+                mic_cleanup: cfg.mic_cleanup,
+            }
+        });
+        Output {
+            rumble_left: left,
+            rumble_right: right,
+            l2: over.l2.unwrap_or_else(|| cfg.l2.block()),
+            r2: over.r2.unwrap_or_else(|| cfg.r2.block()),
+            lightbar: test.lightbar.unwrap_or_else(|| self.lightbar(cfg, &over, state)),
+            player_leds: over.player_leds.unwrap_or_else(|| self.dot_mask(cfg)),
+            led_brightness: cfg.led_brightness,
+            mute_led: over.mute_led.unwrap_or(muted as u8),
+            mic_mute: muted,
+            audio,
+            motor_power: cfg.motor_power,
+            trigger_power: cfg.trigger_power,
+            haptic_filter: cfg.haptic_filter,
+            light_fade: test.fade,
+        }
+    }
+
+    /// Tick off the panel's input check list.
+    fn track(&mut self, s: &State) {
+        let mut found: Vec<&'static str> =
+            s.pressed_names().into_iter().filter(|n| INPUTS.contains(n)).collect();
+        for (name, value) in [("l2_full", s.l2), ("r2_full", s.r2)] {
+            if value >= 250 {
+                found.push(name);
+            }
+        }
+        let round = self.shared.checklist_round.load(Ordering::Relaxed);
+        if round != self.round {
+            (self.round, self.sectors) = (round, [0, 0]);
+        }
+        let sticks = [("left_stick_circle", s.lx, s.ly), ("right_stick_circle", s.rx, s.ry)];
+        for (i, (name, x, y)) in sticks.into_iter().enumerate() {
+            let (dx, dy) = (x as f32 - 128.0, y as f32 - 128.0);
+            if dx.hypot(dy) > 100.0 {
+                let sector = ((dy.atan2(dx) + PI) / (2.0 * PI) * 8.0) as u32 % 8;
+                self.sectors[i] |= 1 << sector;
+                if self.sectors[i] == 0xFF {
+                    found.push(name);
+                }
+            }
+        }
+        let fingers = s.touches.iter().filter(|t| t.active).count();
+        if fingers > 0 {
+            found.push("touch_one");
+        }
+        if fingers == 2 {
+            found.push("touch_two");
+        }
+        if s.gyro.iter().any(|v| v.abs() > 120.0) {
+            found.push("gyro");
+        }
+        if s.accel.iter().map(|v| v * v).sum::<f32>() > 4.0 {
+            found.push("shake");
+        }
+
+        let mut live = lock(&self.shared.live);
+        let before = live.seen.len();
+        live.seen.extend(found);
+        if live.seen.len() != before {
+            let _ = std::fs::write(self.shared.folder.join("inputs_tested.json"), json!(live.seen).to_string());
+        }
+    }
+
+    /// Only the lowest connected player moves the mouse, so two people can't fight over it.
+    fn drives_mouse(&self) -> bool {
+        lock(&self.shared.live).pads[..self.number].iter().all(Option::is_none)
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let mut last_sent: Option<[u8; p::COMMON_LEN]> = None;
+        let mut sent_at = Instant::now();
+        let mut seen_at = Instant::now();
+        let mut apply_at = Instant::now();
+        let (mut mute_was, mut released) = (false, false);
+
+        while self.shared.running.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            let read = self.pad.read(100)?;
+            if Instant::now() >= apply_at {
+                apply_at = Instant::now() + Duration::from_millis(300);
+                self.apply_features();
+            }
+            let Some(state) = read else {
+                // Silence: leave only if Windows no longer lists the controller.
+                if seen_at.elapsed() > Duration::from_secs(3) {
+                    seen_at = Instant::now();
+                    if !lock(&self.shared.present).contains(&self.path) {
+                        return Err("controller disconnected".into());
+                    }
+                }
+                continue;
+            };
+            seen_at = Instant::now();
+            self.shared.publish(self.number, state);
+            self.track(&state);
+            let cfg = self.shared.config();
+
+            if self.shared.hands_off(&cfg) {
+                if !released {
+                    released = true;
+                    self.touch.release(&mut system::inject);
+                    let calm = Output {
+                        lightbar: self.lightbar(&cfg, &Override::default(), &state),
+                        player_leds: self.dot_mask(&cfg),
+                        ..Default::default()
+                    };
+                    self.pad.send(&calm)?;
+                }
+                continue;
+            }
+            released = false;
+
+            let pressed = state.pressed("mute");
+            let mut muted = lock(&self.shared.live).pads[self.number].as_ref().is_some_and(|p| p.muted);
+            if pressed && !mute_was && cfg.mute_button {
+                muted = !muted;
+                self.shared.pad(self.number, |pad| pad.muted = muted);
+                lock(&self.shared.over)[self.number].mute_led = None;
+            }
+            mute_was = pressed;
+
+            let mouse = self.drives_mouse();
+            if mouse && cfg.touch_mouse {
+                self.touch.update(&state, cfg.touch_sensitivity, &mut system::inject);
+            } else {
+                self.touch.release(&mut system::inject);
+            }
+            if mouse {
+                self.gyro.update(&state, &cfg.gyro_mode, cfg.gyro_sensitivity, &mut system::inject);
+            }
+            let over = lock(&self.shared.over)[self.number];
+            if let Some(xbox) = self.xbox.as_mut() {
+                let mut l2 = over.l2_threshold.unwrap_or(cfg.l2_threshold);
+                let mut r2 = over.r2_threshold.unwrap_or(cfg.r2_threshold);
+                // With a gun click on a trigger, the game gets the pull only
+                // once the click gives way, not at the first touch.
+                let mut seen = state;
+                let [left, right] = &mut self.fired;
+                match p::click_points(&over.l2.unwrap_or_else(|| cfg.l2.block())) {
+                    Some(points) => (seen.l2, l2) = (p::click_gate(left, state.l2, state.l2_status, points), 0),
+                    None => *left = false,
+                }
+                match p::click_points(&over.r2.unwrap_or_else(|| cfg.r2.block())) {
+                    Some(points) => (seen.r2, r2) = (p::click_gate(right, state.r2, state.r2_status, points), 0),
+                    None => *right = false,
+                }
+                if let Err(e) = xbox.update(&seen, l2, r2) {
+                    self.xbox = None;
+                    self.error("xbox", Some(e));
+                }
+            }
+
+            let output = self.build_output(&cfg, &state, muted);
+            let packed = output.common();
+            self.shared.pad(self.number, |pad| pad.lightbar = output.lightbar);
+            // Re-send once a second in case another program overwrote us.
+            if last_sent != Some(packed) || sent_at.elapsed() > Duration::from_secs(1) {
+                self.pad.send(&output)?;
+                (last_sent, sent_at) = (Some(packed), Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.touch.release(&mut system::inject);
+        self.haptics = None;
+        self.xbox = None;
+        let _ = self.pad.send(&Output::default()); // triggers limp, motors off
+    }
+}
+
+// ----------------------------------------------------------------- manager ----
+
+#[derive(Debug, PartialEq)]
+enum Place {
+    /// A new controller takes this free player number.
+    Take(usize),
+    /// The same controller is now on Bluetooth too: move it over from the cable,
+    /// because while both are connected it only plays sound sent wirelessly.
+    Replace(usize),
+    /// Already running, or every player number is taken.
+    Skip,
+}
+
+/// Where a freshly found controller goes. `taken` holds (address, on Bluetooth)
+/// per player; `before` remembers who had which number.
+fn place(
+    taken: &[Option<(String, bool)>; PLAYERS],
+    before: &HashMap<String, usize>,
+    mac: &str,
+    bluetooth: bool,
+) -> Place {
+    if let Some(i) = taken.iter().position(|t| t.as_ref().is_some_and(|t| t.0 == mac)) {
+        let was_bluetooth = taken[i].as_ref().is_some_and(|t| t.1);
+        return if bluetooth && !was_bluetooth { Place::Replace(i) } else { Place::Skip };
+    }
+    let free = |i: usize| taken[i].is_none();
+    // Its old number if possible, then one nobody else has a claim on.
+    before
+        .get(mac)
+        .copied()
+        .filter(|&i| free(i))
+        .or_else(|| (0..PLAYERS).find(|&i| free(i) && !before.values().any(|&v| v == i)))
+        .or_else(|| (0..PLAYERS).find(|&i| free(i)))
+        .map_or(Place::Skip, Place::Take)
+}
+
+struct Running {
+    path: CString,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+struct Manager {
+    shared: Arc<Shared>,
+    running: [Option<Running>; PLAYERS],
+    before: HashMap<String, usize>,
+    /// Paths not worth opening again before this time (a second link, or a dead one).
+    skipped: HashMap<CString, Instant>,
+    hidhide: HidHide,
+    hidden_pads: usize,
+    mods: Option<Arc<AtomicBool>>,
+}
+
+impl Manager {
+    /// Stop one controller's loop and forget the controller.
+    fn remove(&mut self, player: usize) {
+        let was_running = self.running[player].take().map(|running| {
+            running.stop.store(true, Ordering::Relaxed);
+            let _ = running.thread.join();
+        });
+        if was_running.is_none() {
+            return;
+        }
+        let mut live = lock(&self.shared.live);
+        live.pads[player] = None;
+        live.errors.retain(|&(who, _), _| who != player);
+        drop(live);
+        self.skipped.clear(); // its other link may take over right away
+        *lock(&self.shared.shown) = None;
+        self.shared.wake.signal();
+    }
+
+    /// Start at most one new controller per scan, so players come up in order.
+    fn scan(&mut self) {
+        for player in 0..PLAYERS {
+            if self.running[player].as_ref().is_some_and(|r| r.thread.is_finished()) {
+                self.remove(player);
+            }
+        }
+        let Ok(found) = device::hid().map(|mut api| device::list(&mut api)) else { return };
+        *lock(&self.shared.present) = found.iter().map(|f| f.path.clone()).collect();
+        if found.is_empty() && self.running.iter().all(Option::is_none) {
+            let text = "No DualSense found. Plug it in, or pair it over Bluetooth.";
+            self.shared.error(APP, "controller", Some(text.into()));
+        }
+        for candidate in found {
+            if self.running.iter().flatten().any(|r| r.path == candidate.path)
+                || self.skipped.get(&candidate.path).is_some_and(|&until| Instant::now() < until)
+            {
+                continue;
+            }
+            let later = Instant::now() + Duration::from_secs(5);
+            match self.start(&candidate) {
+                Ok(true) => {
+                    self.shared.error(APP, "controller", None);
+                    break;
+                }
+                Ok(false) => {
+                    self.skipped.insert(candidate.path, later);
+                }
+                // Only worth mentioning if no controller works at all.
+                Err(e) if self.running.iter().all(Option::is_none) => {
+                    self.shared.error(APP, "controller", Some(e));
+                }
+                Err(_) => {
+                    self.skipped.insert(candidate.path, later);
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, found: &Found) -> Result<bool, String> {
+        let pad = DualSense::open_found(&*device::hid()?, found)?;
+        let info = pad.info()?;
+        // Windows can list a wireless pad that has gone quiet. Don't give it a
+        // player number (or take over its cable) until it actually talks.
+        if found.bluetooth && !(0..3).any(|_| matches!(pad.read(100), Ok(Some(_)))) {
+            return Ok(false);
+        }
+        let mac = info["mac"].as_str().unwrap_or_default().to_string();
+        let taken = lock(&self.shared.live)
+            .pads
+            .each_ref()
+            .map(|p| p.as_ref().map(|p| (p.mac.clone(), p.bluetooth)));
+        let player = match place(&taken, &self.before, &mac, found.bluetooth) {
+            Place::Take(i) => i,
+            Place::Replace(i) => {
+                self.remove(i);
+                i
+            }
+            Place::Skip => return Ok(false),
+        };
+        self.before.insert(mac.clone(), player);
+        let container = device::container_id(&found.path);
+        lock(&self.shared.live).pads[player] = Some(Pad {
+            path: found.path.clone(),
+            container: container.clone(),
+            mac,
+            bluetooth: found.bluetooth,
+            info,
+            ..Default::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut one = Player {
+            shared: self.shared.clone(),
+            number: player,
+            stop: stop.clone(),
+            pad,
+            path: found.path.clone(),
+            container,
+            xbox: None,
+            fired: [false; 2],
+            rumble: Default::default(),
+            haptics: None,
+            haptics_retry: Instant::now(),
+            touch: TouchMouse::default(),
+            gyro: GyroMouse::default(),
+            sectors: [0, 0],
+            round: self.shared.checklist_round.load(Ordering::Relaxed),
+            started: Instant::now(),
+        };
+        let thread = thread::spawn(move || {
+            audio::init_thread(false);
+            // An error here just means the controller left; the manager sees the thread end.
+            let _ = one.run();
+            one.close();
+        });
+        self.running[player] = Some(Running { path: found.path.clone(), stop, thread });
+        Ok(true)
+    }
+
+    /// The parts shared by all controllers: hiding the real ones and game mods.
+    fn apply_features(&mut self) {
+        let cfg = self.shared.config();
+        self.apply_mods(cfg.dsx_server);
+
+        let (pads, emulated) = {
+            let live = lock(&self.shared.live);
+            (live.pads.iter().flatten().count(), live.pads.iter().flatten().filter(|p| p.xbox_on).count())
+        };
+        // Hide only once every controller has its stand-in.
+        let off = self.shared.hands_off(&cfg);
+        let want_hidden = !off && cfg.hide_real && pads > 0 && emulated == pads;
+        if want_hidden {
+            if (self.hidhide.hidden.is_empty() || pads > self.hidden_pads) && !self.shared.failed(APP, "hidhide") {
+                let present: Vec<String> =
+                    lock(&self.shared.present).iter().filter_map(|path| device::instance_id(path)).collect();
+                match self.hidhide.hide(&present) {
+                    Ok(()) => self.hidden_pads = pads,
+                    Err(e) => {
+                        let _ = self.hidhide.unhide();
+                        self.shared.error(APP, "hidhide", Some(e));
+                    }
+                }
+            }
+        } else if off || !cfg.hide_real || pads == 0 || emulated == 0 {
+            // (A controller that just arrived has no stand-in yet: leave the others hidden.)
+            self.hidden_pads = 0;
+            if let Err(e) = self.hidhide.unhide() {
+                self.shared.error(APP, "hidhide", Some(e));
+            } else if !cfg.hide_real {
+                self.shared.error(APP, "hidhide", None);
+            }
+        }
+
+        let mut live = lock(&self.shared.live);
+        live.hidden = !self.hidhide.hidden.is_empty();
+        live.dsx_on = self.mods.is_some();
+    }
+
+    fn apply_mods(&mut self, wanted: bool) {
+        if !wanted {
+            if let Some(flag) = self.mods.take() {
+                flag.store(false, Ordering::Relaxed);
+            }
+            self.shared.error(APP, "dsx", None);
+        } else if self.mods.is_none() && !self.shared.failed(APP, "dsx") {
+            let socket = UdpSocket::bind(("127.0.0.1", dsx::PORT))
+                .and_then(|s| s.set_read_timeout(Some(Duration::from_millis(200))).map(|_| s));
+            match socket {
+                Ok(socket) => {
+                    dsx::write_port_file();
+                    let flag = Arc::new(AtomicBool::new(true));
+                    let (shared, running) = (self.shared.clone(), flag.clone());
+                    thread::spawn(move || shared.serve_mods(socket, running));
+                    self.mods = Some(flag);
+                }
+                Err(e) => self.shared.error(APP, "dsx", Some(e.to_string())),
+            }
+        }
+    }
+
+    fn run(&mut self) {
+        let mut scan_at = Instant::now();
+        while self.shared.running.load(Ordering::Relaxed) {
+            if Instant::now() >= scan_at {
+                self.shared.release_closed_mod();
+                self.scan();
+                scan_at = Instant::now() + Duration::from_millis(700);
+            }
+            self.apply_features();
+            thread::sleep(Duration::from_millis(150));
+        }
+        for player in 0..PLAYERS {
+            self.remove(player);
+        }
+        if let Err(e) = self.hidhide.unhide() {
+            eprintln!("could not unhide the controller: {e}");
+        }
+    }
+}
+
+/// Run on its own thread until `shared.running` goes false, then clean up.
+pub fn start(shared: Arc<Shared>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        if let Err(e) = device::hid() {
+            shared.error(APP, "controller", Some(e));
+            shared.stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        let watched = shared.clone();
+        thread::spawn(move || watched.watch_games());
+        let updates = shared.clone();
+        thread::spawn(move || updates.watch_updates());
+        let mut hidhide = HidHide::new(&shared.folder);
+        let _ = hidhide.unhide(); // left over from a crash or forced shutdown
+        let mut manager = Manager {
+            shared: shared.clone(),
+            running: Default::default(),
+            before: Default::default(),
+            skipped: Default::default(),
+            hidhide,
+            hidden_pads: 0,
+            mods: None,
+        };
+        manager.run();
+        shared.stopped.store(true, Ordering::Relaxed);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn taken(entries: &[(usize, &str, bool)]) -> [Option<(String, bool)>; PLAYERS] {
+        let mut slots: [Option<(String, bool)>; PLAYERS] = Default::default();
+        for &(i, mac, bluetooth) in entries {
+            slots[i] = Some((mac.to_string(), bluetooth));
+        }
+        slots
+    }
+
+    #[test]
+    fn controllers_get_player_numbers_in_order() {
+        let none = HashMap::new();
+        assert_eq!(place(&taken(&[]), &none, "a", true), Place::Take(0));
+        assert_eq!(place(&taken(&[(0, "a", true)]), &none, "b", true), Place::Take(1));
+        let full = taken(&[(0, "a", true), (1, "b", true), (2, "c", true), (3, "d", true)]);
+        assert_eq!(place(&full, &none, "e", true), Place::Skip);
+    }
+
+    #[test]
+    fn a_returning_controller_keeps_its_number() {
+        let before = HashMap::from([("a".to_string(), 0), ("b".to_string(), 1)]);
+        assert_eq!(place(&taken(&[]), &before, "b", true), Place::Take(1));
+        // A stranger leaves the others' numbers free for them.
+        assert_eq!(place(&taken(&[(0, "a", true)]), &before, "c", true), Place::Take(2));
+    }
+
+    #[test]
+    fn one_controller_is_never_two_players() {
+        let none = HashMap::new();
+        // Pairing a plugged-in pad moves it to Bluetooth; plugging in a wireless one changes nothing.
+        assert_eq!(place(&taken(&[(0, "a", false)]), &none, "a", true), Place::Replace(0));
+        assert_eq!(place(&taken(&[(0, "a", true)]), &none, "a", false), Place::Skip);
+    }
+
+    #[test]
+    fn the_window_shows_a_connected_player() {
+        assert_eq!(shown_player(&[true, true, false, false], 1), 1);
+        assert_eq!(shown_player(&[false, false, true, false], 0), 2);
+        assert_eq!(shown_player(&[false; PLAYERS], 3), 0);
+    }
+}

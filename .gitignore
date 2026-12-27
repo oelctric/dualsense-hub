@@ -1,0 +1,10 @@
+# Your own settings
+/config.json
+/inputs_tested.json
+/hidden.json
+
+# Built files and local build folder
+/DualSenseHub.exe
+/.cargo/
+/target/
+/dist/
