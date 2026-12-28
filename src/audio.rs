@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
@@ -50,6 +50,61 @@ pub fn init_thread(realtime: bool) {
 
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { win(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL), "audio system") }
+}
+
+/// Which speaker and microphone Windows uses now, for each of its three roles.
+pub struct Defaults(Vec<(EDataFlow, ERole, String)>);
+
+fn current_default(flow: EDataFlow, role: ERole) -> Option<(String, String)> {
+    let device = unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()? };
+    Some((device_id(&device), friendly_name(&device)))
+}
+
+pub fn defaults() -> Defaults {
+    let mut found = Vec::new();
+    for flow in [eRender, eCapture] {
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if let Some((id, _)) = current_default(flow, role) {
+                found.push((flow, role, id));
+            }
+        }
+    }
+    Defaults(found)
+}
+
+/// Windows makes a newly plugged-in controller the default speaker and mic.
+/// Put back whatever it took.
+pub fn restore_defaults(before: &Defaults) {
+    for (flow, role, id) in &before.0 {
+        match current_default(*flow, *role) {
+            Some((now, name)) if now != *id && name.contains("DualSense") => {
+                if let Err(e) = set_default(id, *role) {
+                    eprintln!("could not restore the default sound device: {e}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Windows has no public call for this; sound switchers all use this one,
+/// unchanged since Windows 7 (IPolicyConfig::SetDefaultEndpoint).
+fn set_default(id: &str, role: ERole) -> Result<()> {
+    const CLASS: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const INTERFACE: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    unsafe {
+        let object: IUnknown = win(CoCreateInstance(&CLASS, None, CLSCTX_ALL), "sound settings")?;
+        let mut raw = std::ptr::null_mut::<c_void>();
+        win(object.query(&INTERFACE, &mut raw).ok(), "sound settings")?;
+        let table = *(raw as *const *const *const c_void);
+        // 3 methods every COM object has, then 10 others, then SetDefaultEndpoint.
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT = std::mem::transmute(*table.add(13));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*table.add(2));
+        let result = set(raw, PCWSTR(id.as_ptr()), role);
+        release(raw);
+        win(result.ok(), "sound settings")
+    }
 }
 
 fn friendly_name(device: &IMMDevice) -> String {

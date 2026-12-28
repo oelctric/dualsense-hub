@@ -7,7 +7,7 @@ use std::thread;
 
 use serde_json::{json, Value};
 
-use crate::engine::{lock, Shared, View, APP, INPUTS, PLAYER_COLOURS};
+use crate::engine::{lock, Shared, View, APP, PLAYER_COLOURS};
 use crate::gfx::{Align, Font, C, R};
 use crate::config::AUTO_DOTS;
 use crate::pad;
@@ -25,13 +25,6 @@ const PAGES: [(&str, &str, &str); 6] = [
     ("\u{E767}", "Sound", "Speaker, microphone and vibration."),
     ("\u{E962}", "Motion", "Use the touchpad and motion sensor as a mouse."),
     ("\u{E7F4}", "Games", "How games see the controller."),
-];
-
-const INPUT_NAMES: [&str; 25] = [
-    "✕ Cross", "○ Circle", "□ Square", "△ Triangle", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
-    "L1", "R1", "L2 all the way", "R2 all the way", "Click left stick", "Click right stick", "Circle left stick",
-    "Circle right stick", "Create", "Options", "PS", "Mute", "Press touchpad", "One finger", "Two fingers",
-    "Twist it", "Shake it",
 ];
 
 const EFFECT_NAMES: [&str; 8] =
@@ -224,10 +217,10 @@ impl App {
                     };
                 });
             }
-            Action::ResetChecklist => self.shared.reset_checklist(),
             Action::ClearMods => self.shared.clear_mods(),
             Action::CheckUpdate => self.shared.check_for_update(),
             Action::InstallUpdate => self.shared.install_update(),
+            Action::Open(url) => crate::setup::open(url),
             Action::Setup(_) => {}
             Action::Page(page) => self.open_page(page),
             Action::Player(player) => self.shared.select(player),
@@ -352,7 +345,7 @@ impl App {
     fn controller_page(&mut self, x: f32, y: f32, w: f32, out: &mut Vec<Action>) -> f32 {
         let v = &self.view;
         let (state, colour, leds) = (v.state, self.light_colour(), v.dots);
-        let pad_h = ((w - 36.0) * 808.0 / 1360.0).min(380.0) + 16.0;
+        let pad_h = ((w - 36.0) * 808.0 / 1360.0).min(440.0) + 16.0;
         let numbers = match &state {
             Some(s) => format!(
                 "L2 {}   R2 {}      Sticks {}, {}  ·  {}, {}\nTurning {:.0} / {:.0} / {:.0} °/s      Tilt {:.2} / {:.2} / {:.2} g",
@@ -367,38 +360,7 @@ impl App {
                 ui.g.label(&numbers, r, Font::Small, soft, Align::Center);
             })),
         ];
-        let mut used = card(&mut self.ui, x, y, w, "", hero, out);
-
-        let seen = self.view.seen.clone();
-        let columns = (((w - 36.0) / 138.0) as usize).max(2);
-        let grid_h = INPUTS.len().div_ceil(columns) as f32 * 34.0 + 10.0;
-        let done = seen.len();
-        let check = vec![
-            Item::Custom(46.0, Box::new(move |ui, r, _| {
-                let th = ui.theme;
-                let part = ui.spring(id("progress"), done as f32 / INPUTS.len() as f32, GENTLE);
-                let bar = R::new(r.x, r.y + 20.0, r.w - 80.0, 8.0);
-                ui.g.fill(bar, 4.0, th.fill);
-                ui.g.fill(R::new(bar.x, bar.y, bar.w * part, bar.h), 4.0, th.green);
-                let count = format!("{done} of {}", INPUTS.len());
-                ui.g.label(&count, R::new(r.right() - 72.0, r.y + 2.0, 72.0, 44.0), Font::Strong, th.soft, Align::Right);
-            })),
-            Item::Custom(grid_h, Box::new(move |ui, r, _| {
-                let th = ui.theme;
-                let cell = r.w / columns as f32;
-                for (i, (key, name)) in INPUTS.iter().zip(INPUT_NAMES).enumerate() {
-                    let chip = R::new(r.x + (i % columns) as f32 * cell, r.y + 6.0 + (i / columns) as f32 * 34.0, cell - 6.0, 28.0);
-                    let t = ui.spring(id(("chip", i)), seen.contains(key) as u8 as f32, SNAPPY);
-                    let pop = (t * (1.0 - t)).max(0.0) * 8.0;
-                    let shape = chip.inset(-pop);
-                    ui.g.fill(shape, 8.0, th.fill.mix(th.green.a(0.2), t));
-                    ui.g.label(name, shape, Font::Small, th.soft.mix(th.green, t), Align::Center);
-                }
-            })),
-            Item::Buttons(vec![("reset", "Start over", true, Action::ResetChecklist)]),
-        ];
-        used += card(&mut self.ui, x, y + used, w, "Input check", check, out);
-        used
+        card(&mut self.ui, x, y, w, "", hero, out)
     }
 
     fn light_colour(&self) -> Option<C> {
@@ -604,6 +566,20 @@ impl App {
         if self.view.haptics_ms > 0.0 {
             tests.push(Item::Note(format!("Sound haptics is running with {:.0} ms of audio buffering.", self.view.haptics_ms)));
         }
+        let mut wireless = vec![switch(
+            "virtual_usb",
+            "Speaker and mic for every program",
+            "Bluetooth only. Windows sees the controller as plugged in with a cable.",
+            cfg.virtual_usb,
+        )];
+        if !crate::bridge::installed() {
+            wireless.push(Item::Note("This needs the free USB/IP driver. Install it, then switch this on.".into()));
+            wireless.push(Item::Buttons(vec![("driver", "Get the driver", true, Action::Open(crate::bridge::DRIVER_PAGE))]));
+        } else if cfg.virtual_usb {
+            wireless.push(Item::Note("Pick \"DualSense Wireless Controller\" as speaker or microphone in Windows or your chat app.".into()));
+        }
+        let top = card(&mut self.ui, x, y, w, "Wireless", wireless, out);
+        let y = y + top;
         let mut used = card(&mut self.ui, x, y, w, "Try it", tests, out);
 
         let percent = |key: &'static str, label, value: u8| {
@@ -616,11 +592,10 @@ impl App {
                 options: vec![("Auto", json!("auto")), ("Speaker", json!("speaker")), ("Headphones", json!("headphones")), ("Don't touch", json!("leave"))],
                 current: json!(cfg.audio_route),
             },
-            percent("speaker_volume", "Speaker volume", cfg.speaker_volume),
-            percent("headphone_volume", "Headphone volume", cfg.headphone_volume),
+            percent("volume", "Volume", cfg.volume),
             percent("mic_volume", "Mic volume", cfg.mic_volume),
             switch("mic_cleanup", "Mic noise and echo cancelling", "Done inside the controller.", cfg.mic_cleanup),
-            switch("bt_speaker", "Play the PC's sound through the controller", "Bluetooth only. Over a cable, pick the controller as your Windows speaker.", cfg.bt_speaker),
+            switch("bt_speaker", "TV and controller speaker together", "The controller plays along with your normal speakers. Bluetooth only.", cfg.bt_speaker),
         ];
         used += card(&mut self.ui, x, y + used, w, "Sound", sound, out);
 
@@ -638,7 +613,7 @@ impl App {
             switch("haptic_filter", "Soften HD haptics", "The controller's own filter.", cfg.haptic_filter),
             switch("audio_exclusive", "Lowest delay", "Untick if the sound crackles. Over USB the app keeps the controller speaker to itself.", cfg.audio_exclusive),
         ];
-        used + card(&mut self.ui, x, y + used, w, "Vibration", shake, out)
+        top + used + card(&mut self.ui, x, y + used, w, "Vibration", shake, out)
     }
 
     fn motion_page(&mut self, x: f32, y: f32, w: f32, out: &mut Vec<Action>) -> f32 {

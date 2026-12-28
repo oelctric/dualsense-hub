@@ -7,8 +7,8 @@ use hidapi::{BusType, HidApi, HidDevice};
 use serde_json::{json, Value};
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL,
-    CR_SUCCESS,
+    CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent,
+    CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 
@@ -60,12 +60,43 @@ pub fn list(api: &mut HidApi) -> Vec<Found> {
         .device_list()
         .filter(|d| d.vendor_id() == p::SONY_VID)
         .filter_map(|d| {
+            // Our own pretend wired controller is not another controller.
+            if !matches!(d.bus_type(), BusType::Bluetooth) && is_pretend(d.path()) {
+                return None;
+            }
             let name = p::PIDS.iter().find(|(id, _)| *id == d.product_id())?.1;
             Some(Found { path: d.path().to_owned(), bluetooth: matches!(d.bus_type(), BusType::Bluetooth), name })
         })
         .collect();
     pads.sort_by_key(|pad| !pad.bluetooth);
     pads
+}
+
+/// Is this a software-made USB device? Its family tree starts at a "ROOT"
+/// entry (the USB/IP driver's pretend port), real hardware's at PCI or ACPI.
+fn is_pretend(path: &CStr) -> bool {
+    let Some(instance) = interface_instance(path) else { return false };
+    unsafe {
+        let mut node = 0u32;
+        if CM_Locate_DevNodeW(&mut node, PCWSTR(instance.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return false;
+        }
+        for _ in 0..8 {
+            let mut parent = 0u32;
+            if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS {
+                break;
+            }
+            node = parent;
+            let mut id = [0u16; 400];
+            if CM_Get_Device_IDW(node, &mut id, 0) != CR_SUCCESS {
+                break;
+            }
+            if String::from_utf16_lossy(&id).starts_with("ROOT\\USB") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The name Windows (and HidHide) knows one controller by, from its HID path.
@@ -165,7 +196,10 @@ impl DualSense {
     }
 
     pub fn send(&mut self, output: &Output) -> Result<()> {
-        let common = output.common();
+        self.send_common(output.common())
+    }
+
+    pub fn send_common(&mut self, common: [u8; p::COMMON_LEN]) -> Result<()> {
         let report =
             if self.bluetooth { p::bt_report(&common, self.next_seq()) } else { p::usb_report(&common) };
         self.write(&report)
@@ -174,6 +208,19 @@ impl DualSense {
     /// The next raw input report; 0 bytes if nothing arrived in time.
     pub fn read_raw(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize> {
         text(self.dev.read_timeout(buf, timeout_ms))
+    }
+
+    /// The feature reports a game may ask a wired controller for, as read here.
+    pub fn features(&self) -> Vec<(u8, Vec<u8>)> {
+        [(0x05, 41), (0x09, 20), (0x20, 64)]
+            .into_iter()
+            .filter_map(|(id, len)| Some((id, self.feature(id, len).ok()?)))
+            .collect()
+    }
+
+    /// Understand a raw input report; None if it holds something else.
+    pub fn parse(&self, report: &[u8]) -> Option<State> {
+        p::input_payload(report, self.bluetooth).map(|payload| p::parse_input(payload, &self.cal))
     }
 
     /// The next input report, or None if nothing valid arrived in time.

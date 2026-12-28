@@ -403,7 +403,7 @@ pub fn draw(ui: &mut Ui, r: R, state: Option<State>, light: Option<C>, leds: u8)
     for (name, (area, _)) in &set.areas {
         let t = level(name);
         if t > 0.004 && !matches!(*name, "l3" | "r3") {
-            paint(ui, area, th.accent.a(t), 0.0, 0.0);
+            paint(ui, area, th.green.a(t), 0.0, 0.0);
         }
     }
 
@@ -413,7 +413,7 @@ pub fn draw(ui: &mut Ui, r: R, state: Option<State>, light: Option<C>, leds: u8)
             let full = R::new(left + area.x / dpi, top + area.y / dpi, area.w / dpi, area.h / dpi);
             let part = full.h * value as f32 / 255.0;
             ui.g.clip(R::new(full.x, full.bottom() - part, full.w, part));
-            ui.g.fill_stencil(&area.bitmap, full, th.accent);
+            ui.g.fill_stencil(&area.bitmap, full, th.green);
             ui.g.unclip();
         }
     }
@@ -427,7 +427,7 @@ pub fn draw(ui: &mut Ui, r: R, state: Option<State>, light: Option<C>, leds: u8)
             paint(ui, detail, white.a(t), 0.0, 0.0);
         }
     }
-    paint(ui, &set.logo, th.accent.a(level("ps")), 0.0, 0.0);
+    paint(ui, &set.logo, th.green.a(level("ps")), 0.0, 0.0);
 
     // Player dots, and the mute button the picture leaves out.
     let mask = p::PLAYER_LEDS[leds.min(5) as usize];
@@ -437,8 +437,8 @@ pub fn draw(ui: &mut Ui, r: R, state: Option<State>, light: Option<C>, leds: u8)
         ui.g.disc(px(680.0 + i as f32 * 24.0), py(787.0), 5.0 * fit, colour);
     }
     let mute = R::new(px(696.0), py(893.0), 64.0 * fit, 20.0 * fit);
-    ui.g.fill(mute, mute.h / 2.0, th.accent.a(level("mute")));
-    ui.g.stroke(mute, mute.h / 2.0, ink.mix(th.accent, level("mute")), 5.0 * fit);
+    ui.g.fill(mute, mute.h / 2.0, th.green.a(level("mute")));
+    ui.g.stroke(mute, mute.h / 2.0, ink.mix(th.green, level("mute")), 5.0 * fit);
 
     // Fingers, on the touchpad's slanted sides.
     for (i, touch) in s_.touches.iter().enumerate() {
@@ -462,7 +462,7 @@ pub fn draw(ui: &mut Ui, r: R, state: Option<State>, light: Option<C>, leds: u8)
         let (mx, my) = ((sx as f32 - 128.0) / 128.0 * 24.0, (sy as f32 - 128.0) / 128.0 * 24.0);
         let t = level(name);
         let (x, y) = (px(cx + mx), py(cy + my));
-        ui.g.disc(x, y, (CAP - 4.0) * fit, th.card.mix(th.accent, t));
+        ui.g.disc(x, y, (CAP - 4.0) * fit, th.card.mix(th.green, t));
         paint(ui, &set.caps[i], ink.mix(white, t), mx * s, my * s);
     }
 

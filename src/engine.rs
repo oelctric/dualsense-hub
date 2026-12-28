@@ -1,11 +1,11 @@
 //! Finds every controller, gives each a player number, and runs one loop per
 //! controller: read it, drive Windows features, write back.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::ffi::CString;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -16,6 +16,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use crate::games;
+use crate::bridge::{self, Bridge};
 use crate::update;
 use crate::audio::{self, SoundHaptics};
 use crate::bt_audio;
@@ -24,12 +25,6 @@ use crate::device::{self, DualSense, Found};
 use crate::dsx::{self, Override};
 use crate::protocol::{self as p, Output, State};
 use crate::system::{self, GyroMouse, HidHide, TouchMouse, XboxBridge};
-
-pub const INPUTS: [&str; 25] = [
-    "cross", "circle", "square", "triangle", "dpad_up", "dpad_right", "dpad_down", "dpad_left",
-    "l1", "r1", "l2_full", "r2_full", "l3", "r3", "left_stick_circle", "right_stick_circle",
-    "create", "options", "ps", "mute", "touchpad", "touch_one", "touch_two", "gyro", "shake",
-];
 
 /// Windows allows four Xbox-style pads, and a PS5 colours four players.
 pub const PLAYERS: usize = 4;
@@ -62,7 +57,6 @@ pub struct Live {
     /// Index is the player number, counting from 0.
     pub pads: [Option<Pad>; PLAYERS],
     pub errors: BTreeMap<(usize, &'static str), String>,
-    pub seen: BTreeSet<&'static str>,
     pub hidden: bool,
     pub dsx_on: bool,
     pub autostart: bool,
@@ -80,7 +74,6 @@ pub struct View {
     pub firmware: String,
     pub muted: bool,
     pub errors: Vec<String>,
-    pub seen: BTreeSet<&'static str>,
     pub busy: bool,
     pub xbox_on: bool,
     pub hidden: bool,
@@ -103,8 +96,8 @@ impl View {
     pub fn summary(&self) -> String {
         let battery = self.state.map(|s| (s.battery, s.charge, s.headphones, s.headset_mic, self.muted));
         format!(
-            "{:?}|{}{:?}|{}|{:?}|{:?}|{:?}|{}{}{}{}{}{}|{:?}|{:?}|{}{:?}{:?}",
-            battery, self.player, self.players, self.link, self.errors, self.seen, self.mods, self.busy,
+            "{:?}|{}{:?}|{}|{:?}|{:?}|{}{}{}{}{}{}|{:?}|{:?}|{}{:?}{:?}",
+            battery, self.player, self.players, self.link, self.errors, self.mods, self.busy,
             self.xbox_on, self.hidden, self.dsx_on, self.dsx_active, self.autostart, self.haptics_ms,
             serde_json::to_string(&self.cfg),
             self.hands_off, self.ps5_game, self.update
@@ -162,7 +155,6 @@ pub struct Shared {
     /// The mod's UDP port, and whether it has been seen staying open.
     mod_port: Mutex<Option<(u16, bool)>>,
     /// Counts "Start over" presses, so every controller loop forgets its progress.
-    checklist_round: AtomicU32,
     /// The player the window is showing.
     selected: AtomicUsize,
     pub update: Mutex<update::State>,
@@ -172,6 +164,8 @@ pub struct Shared {
     ps5_game: Mutex<Option<String>>,
     /// Paths of the controllers Windows currently lists.
     present: Mutex<Vec<CString>>,
+    /// The pretend wired controller, while one is plugged in.
+    bridge: Mutex<Option<Arc<Bridge>>>,
     pub running: AtomicBool,
     pub stopped: AtomicBool,
     pub wake: Wake,
@@ -207,11 +201,7 @@ impl Shared {
             std::fs::read(folder.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
         };
         let cfg = Config::default().updated(&read("config.json"));
-        let seen = read("inputs_tested.json")
-            .as_array()
-            .map(|a| INPUTS.into_iter().filter(|i| a.iter().any(|v| v == i)).collect())
-            .unwrap_or_default();
-        let live = Live { seen, autostart: system::autostart_enabled(), ..Default::default() };
+        let live = Live { autostart: system::autostart_enabled(), ..Default::default() };
         Arc::new(Shared {
             folder,
             cfg: Mutex::new(cfg),
@@ -221,17 +211,22 @@ impl Shared {
             busy: Default::default(),
             last_mod: Default::default(),
             mod_port: Default::default(),
-            checklist_round: Default::default(),
             selected: Default::default(),
             update: Default::default(),
             announced: Default::default(),
             ps5_game: Default::default(),
             present: Default::default(),
+            bridge: Default::default(),
             running: AtomicBool::new(true),
             stopped: Default::default(),
             wake: Wake::new(),
             shown: Default::default(),
         })
+    }
+
+    /// The pretend wired controller, if it stands in for the one at `path`.
+    fn bridge_for(&self, path: &CString) -> Option<Arc<Bridge>> {
+        lock(&self.bridge).as_ref().filter(|b| b.path == *path).cloned()
     }
 
     pub fn config(&self) -> Config {
@@ -353,12 +348,6 @@ impl Shared {
         *lock(&self.over) = Default::default();
     }
 
-    pub fn reset_checklist(&self) {
-        lock(&self.live).seen.clear();
-        let _ = std::fs::remove_file(self.folder.join("inputs_tested.json"));
-        self.checklist_round.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Choose which controller the window shows and the tests use.
     pub fn select(&self, player: usize) {
         self.selected.store(player, Ordering::Relaxed);
@@ -406,7 +395,6 @@ impl Shared {
                 })
                 .collect(),
             players,
-            seen: live.seen.clone(),
             busy,
             xbox_on: pad.is_some_and(|p| p.xbox_on),
             hidden: live.hidden,
@@ -617,8 +605,6 @@ struct Player {
     haptics_retry: Instant,
     touch: TouchMouse,
     gyro: GyroMouse,
-    sectors: [u8; 2],
-    round: u32,
     started: Instant,
 }
 
@@ -659,7 +645,8 @@ impl Player {
             speaker: bluetooth && cfg.bt_speaker,
             exclusive: cfg.audio_exclusive,
         };
-        let wanted = active && !audio_test && (route.haptics || route.speaker);
+        let taken = self.shared.bridge_for(&self.path).is_some_and(|b| b.playing());
+        let wanted = active && !audio_test && !taken && (route.haptics || route.speaker);
         if self.haptics.as_ref().is_some_and(|h| h.route != route) {
             self.haptics = None; // a setting changed: reopen with the new one
         }
@@ -734,7 +721,7 @@ impl Player {
         let scale = |v: u32| (v as f32 * cfg.rumble_strength).min(255.0) as u8;
         let (left, right) = test.rumble.unwrap_or((scale(rumble >> 8), scale(rumble & 0xFF)));
         let audio = (cfg.audio_route != "leave").then(|| {
-            let v = cfg.speaker_volume as u32;
+            let v = cfg.volume as u32;
             p::Audio {
                 speaker: match cfg.audio_route.as_str() {
                     "speaker" => true,
@@ -742,7 +729,7 @@ impl Player {
                     _ => !state.headphones,
                 },
                 speaker_volume: if v == 0 { 0 } else { (0x3D + v * (0x64 - 0x3D) / 100) as u8 },
-                headphone_volume: (cfg.headphone_volume as u32 * 127 / 100) as u8,
+                headphone_volume: (v * 127 / 100) as u8,
                 mic_volume: (cfg.mic_volume as u32 * 64 / 100) as u8,
                 mic_cleanup: cfg.mic_cleanup,
             }
@@ -765,52 +752,6 @@ impl Player {
         }
     }
 
-    /// Tick off the panel's input check list.
-    fn track(&mut self, s: &State) {
-        let mut found: Vec<&'static str> =
-            s.pressed_names().into_iter().filter(|n| INPUTS.contains(n)).collect();
-        for (name, value) in [("l2_full", s.l2), ("r2_full", s.r2)] {
-            if value >= 250 {
-                found.push(name);
-            }
-        }
-        let round = self.shared.checklist_round.load(Ordering::Relaxed);
-        if round != self.round {
-            (self.round, self.sectors) = (round, [0, 0]);
-        }
-        let sticks = [("left_stick_circle", s.lx, s.ly), ("right_stick_circle", s.rx, s.ry)];
-        for (i, (name, x, y)) in sticks.into_iter().enumerate() {
-            let (dx, dy) = (x as f32 - 128.0, y as f32 - 128.0);
-            if dx.hypot(dy) > 100.0 {
-                let sector = ((dy.atan2(dx) + PI) / (2.0 * PI) * 8.0) as u32 % 8;
-                self.sectors[i] |= 1 << sector;
-                if self.sectors[i] == 0xFF {
-                    found.push(name);
-                }
-            }
-        }
-        let fingers = s.touches.iter().filter(|t| t.active).count();
-        if fingers > 0 {
-            found.push("touch_one");
-        }
-        if fingers == 2 {
-            found.push("touch_two");
-        }
-        if s.gyro.iter().any(|v| v.abs() > 120.0) {
-            found.push("gyro");
-        }
-        if s.accel.iter().map(|v| v * v).sum::<f32>() > 4.0 {
-            found.push("shake");
-        }
-
-        let mut live = lock(&self.shared.live);
-        let before = live.seen.len();
-        live.seen.extend(found);
-        if live.seen.len() != before {
-            let _ = std::fs::write(self.shared.folder.join("inputs_tested.json"), json!(live.seen).to_string());
-        }
-    }
-
     /// Only the lowest connected player moves the mouse, so two people can't fight over it.
     fn drives_mouse(&self) -> bool {
         lock(&self.shared.live).pads[..self.number].iter().all(Option::is_none)
@@ -823,8 +764,18 @@ impl Player {
         let mut apply_at = Instant::now();
         let (mut mute_was, mut released) = (false, false);
 
+        let mut report = [0u8; 128];
         while self.shared.running.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
-            let read = self.pad.read(100)?;
+            let n = self.pad.read_raw(&mut report, 100)?;
+            let read = self.pad.parse(&report[..n]);
+            let bridge = self.shared.bridge_for(&self.path);
+            if let Some(bridge) = &bridge {
+                if let (Some(state), Some(payload)) = (&read, p::input_payload(&report[..n], self.pad.bluetooth)) {
+                    bridge.input(payload, state.headphones);
+                } else if let Some(frame) = p::mic_frame(&report[..n]) {
+                    bridge.mic(frame);
+                }
+            }
             if Instant::now() >= apply_at {
                 apply_at = Instant::now() + Duration::from_millis(300);
                 self.apply_features();
@@ -841,7 +792,6 @@ impl Player {
             };
             seen_at = Instant::now();
             self.shared.publish(self.number, state);
-            self.track(&state);
             let cfg = self.shared.config();
 
             if self.shared.hands_off(&cfg) {
@@ -900,11 +850,14 @@ impl Player {
             }
 
             let output = self.build_output(&cfg, &state, muted);
-            let packed = output.common();
+            let mut packed = output.common();
+            if let Some(bridge) = &bridge {
+                bridge.overlay(&mut packed);
+            }
             self.shared.pad(self.number, |pad| pad.lightbar = output.lightbar);
             // Re-send once a second in case another program overwrote us.
             if last_sent != Some(packed) || sent_at.elapsed() > Duration::from_secs(1) {
-                self.pad.send(&output)?;
+                self.pad.send_common(packed)?;
                 (last_sent, sent_at) = (Some(packed), Instant::now());
             }
         }
@@ -970,6 +923,8 @@ struct Manager {
     hidhide: HidHide,
     hidden_pads: usize,
     mods: Option<Arc<AtomicBool>>,
+    game_was_on: bool,
+    hide_retry: Instant,
 }
 
 impl Manager {
@@ -1076,8 +1031,6 @@ impl Manager {
             haptics_retry: Instant::now(),
             touch: TouchMouse::default(),
             gyro: GyroMouse::default(),
-            sectors: [0, 0],
-            round: self.shared.checklist_round.load(Ordering::Relaxed),
             started: Instant::now(),
         };
         let thread = thread::spawn(move || {
@@ -1094,6 +1047,7 @@ impl Manager {
     fn apply_features(&mut self) {
         let cfg = self.shared.config();
         self.apply_mods(cfg.dsx_server);
+        let bridged = self.apply_bridge(cfg.virtual_usb, cfg.audio_exclusive);
 
         let (pads, emulated) = {
             let live = lock(&self.shared.live);
@@ -1101,14 +1055,26 @@ impl Manager {
         };
         // Hide only once every controller has its stand-in.
         let off = self.shared.hands_off(&cfg);
-        let want_hidden = !off && cfg.hide_real && pads > 0 && emulated == pads;
+        let xbox_hides = !off && cfg.hide_real && pads > 0 && emulated == pads;
+        let want_hidden = xbox_hides || bridged.is_some();
         if want_hidden {
-            if (self.hidhide.hidden.is_empty() || pads > self.hidden_pads) && !self.shared.failed(APP, "hidhide") {
-                let present: Vec<String> =
-                    lock(&self.shared.present).iter().filter_map(|path| device::instance_id(path)).collect();
+            if (self.hidhide.hidden.is_empty() || (xbox_hides && pads > self.hidden_pads))
+                && Path::new(system::HIDHIDE).exists()
+                && Instant::now() >= self.hide_retry
+            {
+                // With only the pretend controller, hide just the one it stands in for.
+                let present: Vec<String> = match &bridged {
+                    Some(path) if !xbox_hides => device::instance_id(path).into_iter().collect(),
+                    _ => lock(&self.shared.present).iter().filter_map(|path| device::instance_id(path)).collect(),
+                };
                 match self.hidhide.hide(&present) {
-                    Ok(()) => self.hidden_pads = pads,
+                    Ok(()) => {
+                        self.hidden_pads = pads;
+                        self.shared.error(APP, "hidhide", None);
+                    }
                     Err(e) => {
+                        // Often just another program using HidHide right now.
+                        self.hide_retry = Instant::now() + Duration::from_secs(10);
                         let _ = self.hidhide.unhide();
                         self.shared.error(APP, "hidhide", Some(e));
                     }
@@ -1127,6 +1093,48 @@ impl Manager {
         let mut live = lock(&self.shared.live);
         live.hidden = !self.hidhide.hidden.is_empty();
         live.dsx_on = self.mods.is_some();
+    }
+
+    /// Plug the pretend wired controller in or out. Returns the wireless
+    /// controller it currently stands in for.
+    fn apply_bridge(&mut self, wanted: bool, lowest_delay: bool) -> Option<CString> {
+        // The lowest player that is on Bluetooth.
+        let target = lock(&self.shared.live)
+            .pads
+            .iter()
+            .flatten()
+            .find(|p| p.bluetooth && p.state.is_some())
+            .map(|p| p.path.clone())
+            .filter(|_| wanted && bridge::installed());
+        let current = lock(&self.shared.bridge).clone();
+        if current.as_ref().map(|b| &b.path) != target.as_ref() {
+            if let Some(old) = current {
+                lock(&self.shared.bridge).take();
+                old.close();
+            }
+            if let Some(path) = &target {
+                if !self.shared.failed(APP, "usb") {
+                    match Bridge::start(path) {
+                        Ok(new) => *lock(&self.shared.bridge) = Some(Arc::new(new)),
+                        Err(e) => self.shared.error(APP, "usb", Some(e)),
+                    }
+                }
+            }
+        }
+        if !wanted {
+            self.shared.error(APP, "usb", None);
+        }
+        // Once no game with its own support is left, its lights and triggers go too.
+        let game = lock(&self.shared.ps5_game).is_some();
+        let bridge = lock(&self.shared.bridge).clone();
+        if let Some(bridge) = &bridge {
+            bridge.set_lowest_delay(lowest_delay);
+            if self.game_was_on && !game {
+                bridge.forget_programs();
+            }
+        }
+        self.game_was_on = game;
+        bridge.map(|b| b.path.clone())
     }
 
     fn apply_mods(&mut self, wanted: bool) {
@@ -1162,6 +1170,9 @@ impl Manager {
             self.apply_features();
             thread::sleep(Duration::from_millis(150));
         }
+        if let Some(bridge) = lock(&self.shared.bridge).take() {
+            bridge.close();
+        }
         for player in 0..PLAYERS {
             self.remove(player);
         }
@@ -1193,6 +1204,8 @@ pub fn start(shared: Arc<Shared>) -> JoinHandle<()> {
             hidhide,
             hidden_pads: 0,
             mods: None,
+            game_was_on: false,
+            hide_retry: Instant::now(),
         };
         manager.run();
         shared.stopped.store(true, Ordering::Relaxed);

@@ -25,6 +25,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::bridge;
 use crate::gfx::{Align, Font, Gfx, Theme, C, R};
 use crate::pad::{self, Art};
 use crate::widgets::{card, id, Action, Item, Ui, GENTLE};
@@ -189,7 +190,7 @@ fn install(me: &Path, autostart: bool, desktop: bool) -> Result<PathBuf, String>
     put(me, &program)?;
     // Keep the settings of a copy that was run from somewhere else.
     if let Some(from) = old.as_deref().and_then(Path::parent) {
-        for name in ["config.json", "inputs_tested.json"] {
+        for name in ["config.json"] {
             if !folder.join(name).exists() {
                 let _ = std::fs::copy(from.join(name), folder.join(name));
             }
@@ -255,10 +256,13 @@ fn missing_drivers() -> Vec<(&'static str, &'static str)> {
     if !Path::new(system::HIDHIDE).exists() {
         missing.push(("Get HidHide", "https://github.com/nefarius/HidHide/releases/latest"));
     }
+    if !bridge::installed() {
+        missing.push(("Get USB/IP (wireless mic)", bridge::DRIVER_PAGE));
+    }
     missing
 }
 
-fn open(url: &str) {
+pub(crate) fn open(url: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
     }
@@ -417,7 +421,7 @@ impl Setup {
                 if program.is_some() {
                     if !self.missing.is_empty() {
                         let mut items = vec![Item::Note(
-                            "Two free drivers add Xbox mode and hiding the controller. Everything else already works.".into(),
+                            "Free drivers add Xbox mode, hiding the controller and a wireless mic. Everything else already works.".into(),
                         )];
                         let buttons = self.missing.iter().map(|&(name, url)| (url, name, true, Action::Setup(url))).collect();
                         items.push(Item::Buttons(buttons));

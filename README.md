@@ -29,6 +29,26 @@ downloads the installer, checks it against the release's SHA-256 checksum, swaps
 reopens. Your settings are kept. Nothing about you is sent, and you can switch the checking off on
 the **Games** page.
 
+## Speaker and mic over Bluetooth
+
+Turn on **Speaker and mic for every program** on the **Sound** page and Windows sees your wireless
+controller as if it were plugged in with a cable. Any program can then pick it as speaker and
+microphone, and games with PS5 support get a "wired" controller to talk to.
+
+It needs the free [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) driver
+(tried with 0.9.8.1). The app plays a pretend USB controller over it, on this PC only (127.0.0.1).
+
+- Off by default. It stands in for one wireless controller.
+- Your default speaker and microphone stay as they were. Pick the controller inside the program
+  that should use it.
+- With [HidHide](https://github.com/nefarius/HidHide) installed, games see only the pretend
+  controller, not both.
+- Delay from a program to vibration through the pretend speaker: about 115 ms on one PC with
+  **Lowest delay** on (measured with the motion sensor). That is slower than the app's own sound
+  haptics.
+- Checked so far: inputs, vibration sent through the new speaker (with the motion sensor), and the
+  speaker and microphone by ear. Triggers inside a real game have **not** been checked.
+
 ## Using it
 
 Closing the window keeps it running as an icon by the clock, so your trigger and light settings
@@ -76,8 +96,8 @@ Tested on one standard DualSense.
 
 ## Limits
 
-- Over Bluetooth, other programs cannot use the controller as a speaker or microphone. The app
-  can send the PC's sound to it, but for voice chat use the cable.
+- Using the speaker or microphone over Bluetooth needs the extra driver above. Sound shares the
+  radio with the buttons, so a weak Bluetooth link drops more easily.
 - A controller that is plugged in **and** still connected over Bluetooth plays sound only over
   Bluetooth. Hold the PS button for 10 seconds to disconnect it first.
 - No firmware updates and no factory, pairing or calibration commands: a mistake could
@@ -118,6 +138,8 @@ To publish a new version, raise `version` in `Cargo.toml`, commit, and run `.\re
 - `src/audio.rs`, `src/bt_audio.rs`: sound and vibration, over cable and Bluetooth
 - `src/system.rs`: mouse, Xbox controller, HidHide, autostart
 - `src/dsx.rs`: trigger mod support
+- `src/usb.rs`, `src/bridge.rs`: the pretend wired controller. Its USB descriptors match the dumps in
+  [dualsense-bluetooth-as-usb](https://github.com/arpan2711/dualsense-bluetooth-as-usb) (MIT)
 - `src/games.rs`: notices a running game with its own PS5 support
 - `src/update.rs`, `src/setup.rs`: updates, and the installer
 - `src/window.rs`, `src/gfx.rs`, `src/widgets.rs`, `src/pages.rs`: the window, drawn with Direct2D

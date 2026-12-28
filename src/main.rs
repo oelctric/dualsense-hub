@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod bridge;
 mod bt_audio;
 mod config;
 mod device;
@@ -25,6 +26,7 @@ mod selftest;
 mod setup;
 mod system;
 mod update;
+mod usb;
 mod widgets;
 mod window;
 

@@ -15,10 +15,11 @@ pub enum Action {
     Test(&'static str),
     Colour([f32; 3]), // hue, saturation, brightness
     Autostart(bool),
-    ResetChecklist,
     ClearMods,
     CheckUpdate,
     InstallUpdate,
+    /// Show a web page.
+    Open(&'static str),
     /// A button in the installer.
     Setup(&'static str),
     Page(usize),

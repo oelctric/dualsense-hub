@@ -65,6 +65,7 @@ impl State {
     pub fn pressed(&self, name: &str) -> bool {
         self.buttons & button_bit(name) != 0
     }
+    #[cfg(test)]
     pub fn pressed_names(&self) -> Vec<&'static str> {
         button_names().enumerate().filter(|(i, _)| self.buttons >> i & 1 != 0).map(|(_, n)| n).collect()
     }

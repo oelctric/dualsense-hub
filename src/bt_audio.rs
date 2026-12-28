@@ -45,6 +45,11 @@ impl Packer {
         Ok(Packer { seq: 0, counter: 0, buffer, encoder })
     }
 
+    /// How much sound the controller stores before playing it.
+    pub fn set_buffer(&mut self, buffer: u8) {
+        self.buffer = buffer;
+    }
+
     /// The next report. `speaker` is None for vibration only, otherwise
     /// Some(true) for headphones and Some(false) for the built-in speaker.
     pub fn report(&mut self, block: &[Frame], speaker: Option<bool>) -> Result<Vec<u8>, String> {
@@ -130,6 +135,12 @@ fn mic_switch(on: bool) -> Vec<u8> {
     let crc = bt_crc(0xA2, &r[..138]).to_le_bytes();
     r[138..].copy_from_slice(&crc);
     r
+}
+
+/// Start or stop the microphone stream of the controller behind `pad`.
+pub fn set_mic(pad: &DualSense, on: bool) -> Result<(), String> {
+    MIC_LIVE.store(on, Ordering::Relaxed);
+    pad.write_report(&mic_switch(on))
 }
 
 /// The streaming microphone; dropping it switches it off again.
