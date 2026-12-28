@@ -10,7 +10,7 @@ use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -132,6 +132,10 @@ struct Device {
     mic_wanted: AtomicBool,
     /// The controller's own sound buffer: smaller is quicker.
     buffer: AtomicU8,
+    /// Above zero, stereo sound is also felt, this strongly (f32 bits).
+    shake: AtomicU32,
+    /// The defaults Windows took when this plugged in have been put back.
+    settled: AtomicBool,
     headphones: AtomicBool,
     /// When a program last played something that could be heard or felt.
     played: Mutex<Option<Instant>>,
@@ -157,6 +161,8 @@ impl Device {
             mic: Default::default(),
             mic_wanted: Default::default(),
             buffer: AtomicU8::new(SAFE_DELAY),
+            shake: Default::default(),
+            settled: Default::default(),
             headphones: Default::default(),
             played: Default::default(),
             timed: Default::default(),
@@ -382,6 +388,7 @@ impl Device {
         let Ok(mut packer) = Packer::new(SAFE_DELAY) else { return };
         let (mut playing, mut quiet, mut spoken) = (false, 0u32, 0u32);
         let mut due = Instant::now();
+        let mut low = audio::LowPass::new(160.0, 48_000);
         while !self.stop.load(Ordering::Relaxed) {
             let taken: Option<Vec<[i16; 4]>> = {
                 let mut queue = lock(&self.speaker);
@@ -396,9 +403,20 @@ impl Device {
                         spoken = 90;
                     }
                     let volume = self.gain(2);
+                    let shake = f32::from_bits(self.shake.load(Ordering::Relaxed));
+                    // Leave the vibration alone when the program drives it itself.
+                    let own = audible(&samples, 2);
                     samples
                         .iter()
-                        .map(|f| std::array::from_fn(|c| f[c] as f32 / 32768.0 * if c < 2 { volume } else { 1.0 }))
+                        .map(|f| {
+                            let mut out: Frame = std::array::from_fn(|c| f[c] as f32 / 32768.0);
+                            if shake > 0.0 && !own {
+                                let bass = low.apply([out[0], out[1]]);
+                                (out[2], out[3]) = ((bass[0] * shake).clamp(-1.0, 1.0), (bass[1] * shake).clamp(-1.0, 1.0));
+                            }
+                            (out[0], out[1]) = (out[0] * volume, out[1] * volume);
+                            out
+                        })
                         .collect()
                 }
                 _ if quiet > 0 => {
@@ -526,6 +544,7 @@ impl Bridge {
                         thread::sleep(Duration::from_millis(250));
                         audio::restore_defaults(&before);
                     }
+                    device.settled.store(true, Ordering::Relaxed);
                 });
                 Ok(bridge)
             }
@@ -592,6 +611,14 @@ impl Bridge {
     /// Is a program playing something to the controller right now?
     pub fn set_lowest_delay(&self, on: bool) {
         self.device.buffer.store(if on { LOWEST_DELAY } else { SAFE_DELAY }, Ordering::Relaxed);
+    }
+
+    pub fn settled(&self) -> bool {
+        self.device.settled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_shake(&self, gain: f32) {
+        self.device.shake.store(gain.to_bits(), Ordering::Relaxed);
     }
 
     pub fn playing(&self) -> bool {

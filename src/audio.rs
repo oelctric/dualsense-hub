@@ -87,6 +87,67 @@ pub fn restore_defaults(before: &Defaults) {
     }
 }
 
+const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+
+fn is_controller(name: &str) -> bool {
+    name.contains("DualSense") || name.contains("Wireless Controller")
+}
+
+/// Headphones in the controller take over the PC's sound, as on a PS5.
+#[derive(Default)]
+pub struct Takeover {
+    /// The PC's own speakers, one per role, controllers left out.
+    speakers: [Option<String>; 3],
+    /// The controller sound card that has the sound now.
+    target: Option<String>,
+}
+
+impl Takeover {
+    /// Note where sound goes while no controller has it.
+    pub fn remember(&mut self) {
+        if self.target.is_some() {
+            return;
+        }
+        for (slot, role) in self.speakers.iter_mut().zip(ROLES) {
+            if let Some((id, name)) = current_default(eRender, role) {
+                if !is_controller(&name) {
+                    *slot = Some(id);
+                }
+            }
+        }
+    }
+
+    /// Make the controller in this container the PC's speaker.
+    pub fn claim(&mut self, container: Option<&str>) -> Result<()> {
+        if self.target.is_some() {
+            return Ok(());
+        }
+        self.remember();
+        let target = device_id(&controller(eRender, container)?);
+        for role in ROLES {
+            set_default(&target, role)?;
+        }
+        self.target = Some(target);
+        Ok(())
+    }
+
+    /// Give the sound back. When only the headphones came out (`unplugged`),
+    /// a speaker picked by hand in the meantime is left alone.
+    pub fn release(&mut self, unplugged: bool) {
+        let Some(target) = self.target.take() else { return };
+        for (slot, role) in self.speakers.iter().zip(ROLES) {
+            let Some(id) = slot else { continue };
+            let by_hand = current_default(eRender, role).is_some_and(|(now, name)| now != target && !is_controller(&name));
+            if unplugged && by_hand {
+                continue;
+            }
+            if let Err(e) = set_default(id, role) {
+                eprintln!("could not give the sound back: {e}");
+            }
+        }
+    }
+}
+
 /// Windows has no public call for this; sound switchers all use this one,
 /// unchanged since Windows 7 (IPolicyConfig::SetDefaultEndpoint).
 fn set_default(id: &str, role: ERole) -> Result<()> {
@@ -808,15 +869,15 @@ fn audible(block: &[[f32; 4]]) -> bool {
     block.iter().any(|f| f[0].abs().max(f[1].abs()) > 0.0005 || f[2].abs().max(f[3].abs()) > 0.004)
 }
 
-struct LowPass {
+pub(crate) struct LowPass {
     a: f32,
     y: [f32; 2],
 }
 impl LowPass {
-    fn new(cutoff: f32, rate: u32) -> Self {
+    pub(crate) fn new(cutoff: f32, rate: u32) -> Self {
         LowPass { a: 1.0 - (-std::f32::consts::TAU * cutoff / rate as f32).exp(), y: [0.0; 2] }
     }
-    fn apply(&mut self, x: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn apply(&mut self, x: [f32; 2]) -> [f32; 2] {
         for c in 0..2 {
             self.y[c] += self.a * (x[c] - self.y[c]);
         }

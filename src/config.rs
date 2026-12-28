@@ -53,6 +53,8 @@ pub struct Config {
     pub mute_button: bool,
     pub haptic_filter: bool,
     pub bt_speaker: bool,
+    /// Headphones plugged into the controller become the PC's speaker.
+    pub headphone_takeover: bool,
     pub audio_route: String,
     /// Speaker and headphones share it. Older settings had one each.
     pub volume: u8,
@@ -97,6 +99,7 @@ impl Default for Config {
             mic_cleanup: false,
             sound_haptics: false,
             virtual_usb: false,
+            headphone_takeover: true,
             audio_exclusive: true,
             haptics_gain: 1.5,
         }
@@ -111,7 +114,7 @@ fn check(key: &str, value: &Value) -> Option<Value> {
     let choice = |options: &[&str]| value.as_str().filter(|v| options.contains(v)).map(|v| json!(v));
     match key {
         "release" | "check_updates" | "auto_release" | "xbox" | "hide_real" | "dsx_server" | "touch_mouse" | "mute_button" | "mic_cleanup"
-        | "sound_haptics" | "audio_exclusive" | "haptic_filter" | "bt_speaker" | "virtual_usb" => value.as_bool().map(|b| json!(b)),
+        | "sound_haptics" | "audio_exclusive" | "haptic_filter" | "bt_speaker" | "virtual_usb" | "headphone_takeover" => value.as_bool().map(|b| json!(b)),
         "touch_sensitivity" | "gyro_sensitivity" => number(0.2, 4.0, false),
         "l2_threshold" | "r2_threshold" => number(0.0, 250.0, true),
         "trigger_power" | "motor_power" => number(0.0, 7.0, true),

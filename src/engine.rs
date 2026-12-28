@@ -166,6 +166,8 @@ pub struct Shared {
     present: Mutex<Vec<CString>>,
     /// The pretend wired controller, while one is plugged in.
     bridge: Mutex<Option<Arc<Bridge>>>,
+    /// The controller whose headphones have the PC's sound.
+    takeover: Mutex<Option<CString>>,
     pub running: AtomicBool,
     pub stopped: AtomicBool,
     pub wake: Wake,
@@ -217,6 +219,7 @@ impl Shared {
             ps5_game: Default::default(),
             present: Default::default(),
             bridge: Default::default(),
+            takeover: Default::default(),
             running: AtomicBool::new(true),
             stopped: Default::default(),
             wake: Wake::new(),
@@ -639,13 +642,17 @@ impl Player {
     fn apply_haptics(&mut self, cfg: &Config, active: bool) {
         let audio_test = matches!(*lock(&self.shared.busy), Some("haptics" | "speaker" | "mic"));
         let bluetooth = self.pad.bluetooth;
+        // Are this controller's headphones the PC's speaker right now?
+        let has_sound = lock(&self.shared.takeover).as_ref() == Some(&self.path);
         let route = audio::Route {
             bluetooth,
             haptics: cfg.sound_haptics,
             speaker: bluetooth && cfg.bt_speaker,
-            exclusive: cfg.audio_exclusive,
+            // Taking the sound card for ourselves would silence the headphones.
+            exclusive: cfg.audio_exclusive && !has_sound,
         };
-        let taken = self.shared.bridge_for(&self.path).is_some_and(|b| b.playing());
+        // Over Bluetooth the pretend controller then carries sound and vibration.
+        let taken = self.shared.bridge_for(&self.path).is_some_and(|b| b.playing()) || (has_sound && bluetooth);
         let wanted = active && !audio_test && !taken && (route.haptics || route.speaker);
         if self.haptics.as_ref().is_some_and(|h| h.route != route) {
             self.haptics = None; // a setting changed: reopen with the new one
@@ -925,6 +932,8 @@ struct Manager {
     mods: Option<Arc<AtomicBool>>,
     game_was_on: bool,
     hide_retry: Instant,
+    takeover: audio::Takeover,
+    remember_at: Instant,
 }
 
 impl Manager {
@@ -1048,6 +1057,7 @@ impl Manager {
         let cfg = self.shared.config();
         self.apply_mods(cfg.dsx_server);
         let bridged = self.apply_bridge(cfg.virtual_usb, cfg.audio_exclusive);
+        self.apply_takeover(&cfg);
 
         let (pads, emulated) = {
             let live = lock(&self.shared.live);
@@ -1137,6 +1147,56 @@ impl Manager {
         bridge.map(|b| b.path.clone())
     }
 
+    /// Headphones plugged into a controller become the PC's speaker; unplugging
+    /// them, or losing the controller, gives the sound back.
+    fn apply_takeover(&mut self, cfg: &Config) {
+        let wanted = cfg.headphone_takeover && cfg.audio_route != "speaker";
+        let bridge = lock(&self.shared.bridge).clone();
+        // A wireless controller has a sound card only once the pretend one is up.
+        let ready = |p: &Pad| !p.bluetooth || bridge.as_ref().is_some_and(|b| b.path == p.path && b.settled());
+        let headset = lock(&self.shared.live)
+            .pads
+            .iter()
+            .flatten()
+            .find(|p| wanted && p.state.is_some_and(|s| s.headphones) && ready(p))
+            .map(|p| (p.path.clone(), p.container.clone(), p.bluetooth));
+
+        let current = lock(&self.shared.takeover).clone();
+        if current.is_some() && current.as_ref() != headset.as_ref().map(|h| &h.0) {
+            // With the controller or its sound card gone, Windows has already picked
+            // something else by itself; only unplugged headphones leave a choice to respect.
+            let unplugged = lock(&self.shared.live).pads.iter().flatten().any(|p| Some(&p.path) == current.as_ref() && ready(p));
+            self.takeover.release(unplugged);
+            *lock(&self.shared.takeover) = None;
+        }
+        match &headset {
+            Some((path, container, bluetooth)) => {
+                // The pretend controller has a container of its own.
+                let container = container.as_deref().filter(|_| !bluetooth);
+                match self.takeover.claim(container) {
+                    Ok(()) => {
+                        *lock(&self.shared.takeover) = Some(path.clone());
+                        self.shared.error(APP, "takeover", None);
+                    }
+                    Err(e) => self.shared.error(APP, "takeover", Some(e)),
+                }
+            }
+            None => {
+                self.shared.error(APP, "takeover", None);
+                if Instant::now() >= self.remember_at {
+                    self.remember_at = Instant::now() + Duration::from_secs(2);
+                    self.takeover.remember();
+                }
+            }
+        }
+        if let Some(bridge) = &bridge {
+            let felt = lock(&self.shared.takeover).as_ref() == Some(&bridge.path)
+                && cfg.sound_haptics
+                && !self.shared.hands_off(cfg);
+            bridge.set_shake(if felt { cfg.haptics_gain } else { 0.0 });
+        }
+    }
+
     fn apply_mods(&mut self, wanted: bool) {
         if !wanted {
             if let Some(flag) = self.mods.take() {
@@ -1160,6 +1220,7 @@ impl Manager {
     }
 
     fn run(&mut self) {
+        audio::init_thread(false);
         let mut scan_at = Instant::now();
         while self.shared.running.load(Ordering::Relaxed) {
             if Instant::now() >= scan_at {
@@ -1170,6 +1231,7 @@ impl Manager {
             self.apply_features();
             thread::sleep(Duration::from_millis(150));
         }
+        self.takeover.release(false);
         if let Some(bridge) = lock(&self.shared.bridge).take() {
             bridge.close();
         }
@@ -1205,6 +1267,8 @@ pub fn start(shared: Arc<Shared>) -> JoinHandle<()> {
             hidden_pads: 0,
             mods: None,
             game_was_on: false,
+            takeover: Default::default(),
+            remember_at: Instant::now(),
             hide_retry: Instant::now(),
         };
         manager.run();

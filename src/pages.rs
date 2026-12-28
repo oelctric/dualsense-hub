@@ -595,6 +595,7 @@ impl App {
             percent("volume", "Volume", cfg.volume),
             percent("mic_volume", "Mic volume", cfg.mic_volume),
             switch("mic_cleanup", "Mic noise and echo cancelling", "Done inside the controller.", cfg.mic_cleanup),
+            switch("headphone_takeover", "Headphones replace the TV", "Plugged into the controller, they get the PC's sound. Wireless needs the switch above.", cfg.headphone_takeover),
             switch("bt_speaker", "TV and controller speaker together", "The controller plays along with your normal speakers. Bluetooth only.", cfg.bt_speaker),
         ];
         used += card(&mut self.ui, x, y + used, w, "Sound", sound, out);

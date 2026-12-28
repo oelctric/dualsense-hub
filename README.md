@@ -49,6 +49,13 @@ It needs the free [usbip-win2](https://github.com/vadimgrn/usbip-win2/releases/t
 - Checked so far: inputs, vibration sent through the new speaker (with the motion sensor), and the
   speaker and microphone by ear. Triggers inside a real game have **not** been checked.
 
+## Headphones in the controller
+
+Plug headphones into the controller and the PC's sound moves to them, as on a PS5. Unplug them, or
+disconnect the controller, and it moves back to your speakers. Over Bluetooth this needs **Speaker
+and mic for every program** switched on. Programs you have pointed at a particular speaker stay
+there. Switch it off with **Headphones replace the TV** on the **Sound** page.
+
 ## Using it
 
 Closing the window keeps it running as an icon by the clock, so your trigger and light settings
