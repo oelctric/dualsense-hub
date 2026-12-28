@@ -644,16 +644,20 @@ impl Player {
         let bluetooth = self.pad.bluetooth;
         // Are this controller's headphones the PC's speaker right now?
         let has_sound = lock(&self.shared.takeover).as_ref() == Some(&self.path);
+        let bridge = self.shared.bridge_for(&self.path).filter(|_| bluetooth);
         let route = audio::Route {
             bluetooth,
-            haptics: cfg.sound_haptics,
-            speaker: bluetooth && cfg.bt_speaker,
+            // In Hands off the game drives the vibration; the speaker still plays along.
+            haptics: cfg.sound_haptics && active,
+            // (Copying the controller's own sound back to it would only echo.)
+            speaker: bluetooth && cfg.bt_speaker && !audio::default_is_controller(),
             // Taking the sound card for ourselves would silence the headphones.
             exclusive: cfg.audio_exclusive && !has_sound,
+            bridge: bridge.as_ref().map(|b| Arc::as_ptr(b) as usize),
         };
         // Over Bluetooth the pretend controller then carries sound and vibration.
-        let taken = self.shared.bridge_for(&self.path).is_some_and(|b| b.playing()) || (has_sound && bluetooth);
-        let wanted = active && !audio_test && !taken && (route.haptics || route.speaker);
+        let taken = has_sound && bluetooth;
+        let wanted = !audio_test && !taken && (route.haptics || route.speaker);
         if self.haptics.as_ref().is_some_and(|h| h.route != route) {
             self.haptics = None; // a setting changed: reopen with the new one
         }
@@ -669,7 +673,7 @@ impl Player {
                 self.error("haptics", None);
             }
         } else if self.haptics.is_none() && Instant::now() >= self.haptics_retry {
-            let target = audio::Target { path: self.path.clone(), container: self.container.clone() };
+            let target = audio::Target { path: self.path.clone(), container: self.container.clone(), bridge };
             match SoundHaptics::start(cfg.haptics_gain, route, target) {
                 Ok(h) => {
                     self.haptics = Some(h);
@@ -727,20 +731,7 @@ impl Player {
         let rumble = self.rumble.load(Ordering::Relaxed);
         let scale = |v: u32| (v as f32 * cfg.rumble_strength).min(255.0) as u8;
         let (left, right) = test.rumble.unwrap_or((scale(rumble >> 8), scale(rumble & 0xFF)));
-        let audio = (cfg.audio_route != "leave").then(|| {
-            let v = cfg.volume as u32;
-            p::Audio {
-                speaker: match cfg.audio_route.as_str() {
-                    "speaker" => true,
-                    "headphones" => false,
-                    _ => !state.headphones,
-                },
-                speaker_volume: if v == 0 { 0 } else { (0x3D + v * (0x64 - 0x3D) / 100) as u8 },
-                headphone_volume: (v * 127 / 100) as u8,
-                mic_volume: (cfg.mic_volume as u32 * 64 / 100) as u8,
-                mic_cleanup: cfg.mic_cleanup,
-            }
-        });
+        let audio = audio_settings(cfg, state.headphones);
         Output {
             rumble_left: left,
             rumble_right: right,
@@ -808,6 +799,8 @@ impl Player {
                     let calm = Output {
                         lightbar: self.lightbar(&cfg, &Override::default(), &state),
                         player_leds: self.dot_mask(&cfg),
+                        // The speaker still plays along, so it must stay turned up.
+                        audio: audio_settings(&cfg, state.headphones).filter(|_| self.pad.bluetooth && cfg.bt_speaker),
                         ..Default::default()
                     };
                     self.pad.send(&calm)?;
@@ -919,6 +912,24 @@ struct Running {
     path: CString,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+}
+
+/// Speaker, headphone and mic settings as the controller takes them.
+fn audio_settings(cfg: &Config, headphones: bool) -> Option<p::Audio> {
+    (cfg.audio_route != "leave").then(|| {
+        let v = cfg.volume as u32;
+        p::Audio {
+            speaker: match cfg.audio_route.as_str() {
+                "speaker" => true,
+                "headphones" => false,
+                _ => !headphones,
+            },
+            speaker_volume: if v == 0 { 0 } else { (0x3D + v * (0x64 - 0x3D) / 100) as u8 },
+            headphone_volume: (v * 127 / 100) as u8,
+            mic_volume: (cfg.mic_volume as u32 * 64 / 100) as u8,
+            mic_cleanup: cfg.mic_cleanup,
+        }
+    })
 }
 
 struct Manager {

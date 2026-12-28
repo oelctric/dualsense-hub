@@ -132,13 +132,13 @@ struct Device {
     mic_wanted: AtomicBool,
     /// The controller's own sound buffer: smaller is quicker.
     buffer: AtomicU8,
+    /// The PC's own sound, to be played along with what programs send here.
+    mirror: Mutex<VecDeque<Frame>>,
     /// Above zero, stereo sound is also felt, this strongly (f32 bits).
     shake: AtomicU32,
     /// The defaults Windows took when this plugged in have been put back.
     settled: AtomicBool,
     headphones: AtomicBool,
-    /// When a program last played something that could be heard or felt.
-    played: Mutex<Option<Instant>>,
     timed: (Mutex<Vec<Timed>>, Condvar),
     /// When each audio stream's queued transfers run out.
     busy_until: Mutex<HashMap<u32, Instant>>,
@@ -161,10 +161,10 @@ impl Device {
             mic: Default::default(),
             mic_wanted: Default::default(),
             buffer: AtomicU8::new(SAFE_DELAY),
+            mirror: Default::default(),
             shake: Default::default(),
             settled: Default::default(),
             headphones: Default::default(),
-            played: Default::default(),
             timed: Default::default(),
             busy_until: Default::default(),
             stop: Default::default(),
@@ -304,13 +304,11 @@ impl Device {
             }
             (1, false) => {
                 let mut queue = lock(&self.speaker);
-                let mut heard = false;
                 for packet in &mut urb.packets {
                     let from = (packet.offset as usize).min(urb.data.len());
                     let to = from.saturating_add(packet.length as usize).min(urb.data.len());
                     for frame in urb.data[from..to].chunks_exact(8) {
                         let sample: [i16; 4] = std::array::from_fn(|c| i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]));
-                        heard |= sample.iter().any(|v| v.unsigned_abs() > 3);
                         queue.push_back(sample);
                     }
                     packet.actual = packet.length;
@@ -319,9 +317,6 @@ impl Device {
                 let excess = queue.len().saturating_sub(4800);
                 queue.drain(..excess);
                 drop(queue);
-                if heard {
-                    *lock(&self.played) = Some(Instant::now());
-                }
                 self.later(link, urb);
             }
             (2, true) => self.later(link, urb),
@@ -386,7 +381,9 @@ impl Device {
     /// Carry what programs play to the controller, only while there is something.
     fn run_speaker(&self, pad: DualSense) {
         let Ok(mut packer) = Packer::new(SAFE_DELAY) else { return };
-        let (mut playing, mut quiet, mut spoken) = (false, 0u32, 0u32);
+        let (mut playing, mut copying) = (false, false);
+        // Blocks left: of silence to send, and since each kind of sound was heard.
+        let (mut quiet, mut spoken, mut shaking, mut echoed) = (0u32, 0u32, 0u32, 0u32);
         let mut due = Instant::now();
         let mut low = audio::LowPass::new(160.0, 48_000);
         while !self.stop.load(Ordering::Relaxed) {
@@ -395,8 +392,13 @@ impl Device {
                 playing = queue.len() >= if playing { BLOCK } else { BLOCK * 2 };
                 playing.then(|| queue.drain(..BLOCK).collect())
             };
+            let copy: Option<Vec<Frame>> = {
+                let mut queue = lock(&self.mirror);
+                copying = queue.len() >= if copying { BLOCK } else { BLOCK * 2 };
+                copying.then(|| queue.drain(..BLOCK).collect())
+            };
             let audible = |v: &[[i16; 4]], from: usize| v.iter().any(|f| f[from].unsigned_abs() > 3 || f[from + 1].unsigned_abs() > 3);
-            let block: Vec<Frame> = match taken {
+            let program: Option<Vec<Frame>> = match taken {
                 Some(samples) if audible(&samples, 0) || audible(&samples, 2) => {
                     quiet = 90; // about a second of silence after the sound stops
                     if audible(&samples, 0) {
@@ -406,31 +408,40 @@ impl Device {
                     let shake = f32::from_bits(self.shake.load(Ordering::Relaxed));
                     // Leave the vibration alone when the program drives it itself.
                     let own = audible(&samples, 2);
-                    samples
-                        .iter()
-                        .map(|f| {
-                            let mut out: Frame = std::array::from_fn(|c| f[c] as f32 / 32768.0);
-                            if shake > 0.0 && !own {
-                                let bass = low.apply([out[0], out[1]]);
-                                (out[2], out[3]) = ((bass[0] * shake).clamp(-1.0, 1.0), (bass[1] * shake).clamp(-1.0, 1.0));
-                            }
-                            (out[0], out[1]) = (out[0] * volume, out[1] * volume);
-                            out
-                        })
-                        .collect()
+                    if own {
+                        shaking = 90;
+                    }
+                    let shaped = samples.iter().map(|f| {
+                        let mut out: Frame = std::array::from_fn(|c| f[c] as f32 / 32768.0);
+                        if shake > 0.0 && !own {
+                            let bass = low.apply([out[0], out[1]]);
+                            (out[2], out[3]) = ((bass[0] * shake).clamp(-1.0, 1.0), (bass[1] * shake).clamp(-1.0, 1.0));
+                        }
+                        (out[0], out[1]) = (out[0] * volume, out[1] * volume);
+                        out
+                    });
+                    Some(shaped.collect())
                 }
                 _ if quiet > 0 => {
                     quiet -= 1;
-                    vec![[0.0; 4]; BLOCK]
+                    Some(vec![[0.0; 4]; BLOCK])
                 }
-                _ => {
+                _ => None,
+            };
+            if copy.as_ref().is_some_and(|c| c.iter().any(|f| f[0] != 0.0 || f[1] != 0.0)) {
+                echoed = 90;
+            }
+            let block = match (program, copy) {
+                (program, Some(copy)) => mix(program, copy, spoken > 0, shaking > 0),
+                (Some(program), None) => program,
+                (None, None) => {
                     thread::sleep(Duration::from_millis(2));
                     due = Instant::now();
                     continue;
                 }
             };
-            spoken = spoken.saturating_sub(1);
-            let speaker = (spoken > 0).then(|| self.headphones.load(Ordering::Relaxed));
+            let speaker = (spoken > 0 || echoed > 0).then(|| self.headphones.load(Ordering::Relaxed));
+            (spoken, shaking, echoed) = (spoken.saturating_sub(1), shaking.saturating_sub(1), echoed.saturating_sub(1));
             packer.set_buffer(self.buffer.load(Ordering::Relaxed));
             if let Ok(report) = packer.report(&block, speaker) {
                 let _ = pad.write_report(&report);
@@ -621,8 +632,13 @@ impl Bridge {
         self.device.shake.store(gain.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn playing(&self) -> bool {
-        lock(&self.device.played).is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    /// One block of the PC's sound to mix in (speaker L R, haptic L R).
+    pub fn mirror(&self, block: &[Frame]) {
+        let mut queue = lock(&self.device.mirror);
+        queue.extend(block);
+        // Rather drop old sound than fall behind.
+        let excess = queue.len().saturating_sub(BLOCK * 3);
+        queue.drain(..excess);
     }
 }
 
@@ -632,10 +648,34 @@ impl Drop for Bridge {
     }
 }
 
+/// A program's own sound wins; the PC's sound fills what it leaves silent. So a
+/// game that only vibrates still lets the speaker play along.
+fn mix(program: Option<Vec<Frame>>, copy: Vec<Frame>, speaks: bool, shakes: bool) -> Vec<Frame> {
+    let Some(mut out) = program else { return copy };
+    for (o, c) in out.iter_mut().zip(copy) {
+        if !speaks {
+            (o[0], o[1]) = (c[0], c[1]);
+        }
+        if !shakes {
+            (o[2], o[3]) = (c[2], c[3]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn a_game_that_only_vibrates_keeps_the_speaker_playing() {
+        let game = vec![[0.0, 0.0, 0.5, 0.5]];
+        let pc = vec![[0.2, 0.2, 0.1, 0.1]];
+        assert_eq!(mix(Some(game.clone()), pc.clone(), false, true), [[0.2, 0.2, 0.5, 0.5]]);
+        assert_eq!(mix(Some(game), pc.clone(), true, true), [[0.0, 0.0, 0.5, 0.5]]);
+        assert_eq!(mix(None, pc.clone(), false, false), pc);
+    }
 
     fn submit(to: &mut TcpStream, seq: u32, ep: u32, input: bool, length: u32, setup: [u8; 8]) {
         let mut out = Vec::new();

@@ -70,8 +70,9 @@ stay on. To stop it, press **Quit**, or right-click the icon. Keys 1 to 6 switch
 
 ### Hands off by itself
 
-While a game with its own PS5 support is running, the app sends nothing, so the game has the
-controller to itself. It recognises such a game by Sony's controller library (`libScePad.dll`) or
+While a game with its own PS5 support is running, the app leaves the controller to the game. The one
+exception is **TV and controller speaker together**: your PC's sound keeps playing on the controller
+speaker. It recognises such a game by Sony's controller library (`libScePad.dll`) or
 its trigger command names inside the game's program, and only reads files on disk to do it. It
 cannot spot every game.
 

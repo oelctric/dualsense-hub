@@ -644,7 +644,7 @@ impl App {
             switch("hide_real", "Hide the PlayStation controller while pretending", "So games don't see two controllers.", cfg.hide_real),
             switch("dsx_server", "Let game mods made for DSX control the triggers", "", cfg.dsx_server),
             switch("auto_release", "Hands off by itself", "While a game with its own PS5 support is running.", cfg.auto_release),
-            switch("release", "Hands off now", "Stop sending anything, until you switch this off.", cfg.release),
+            switch("release", "Hands off now", "Leave the controller to the game, until you switch this off.", cfg.release),
         ];
         if let Some(game) = &self.view.ps5_game {
             games.push(Item::Note(format!("Hands off: {game} has its own PS5 support.")));

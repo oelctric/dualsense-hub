@@ -15,14 +15,16 @@ use std::thread::{self, JoinHandle};
 use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 
+use crate::bridge::Bridge;
 use crate::bt_audio;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 
 use windows::Win32::Devices::Properties::DEVPKEY_Device_ContainerId;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -91,6 +93,10 @@ const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
 
 fn is_controller(name: &str) -> bool {
     name.contains("DualSense") || name.contains("Wireless Controller")
+}
+
+pub fn default_is_controller() -> bool {
+    current_default(eRender, eConsole).is_some_and(|(_, name)| is_controller(&name))
 }
 
 /// Headphones in the controller take over the PC's sound, as on a PS5.
@@ -195,6 +201,8 @@ fn device_id(device: &IMMDevice) -> String {
 pub struct Target {
     pub path: CString,
     pub container: Option<String>,
+    /// The pretend wired controller, when it is the one sending to this pad.
+    pub bridge: Option<Arc<Bridge>>,
 }
 
 fn container_of(device: &IMMDevice) -> String {
@@ -634,6 +642,30 @@ pub struct HapticShared {
     headphones: AtomicBool,
 }
 
+/// Windows turns a recording of the speakers down along with their volume. This
+/// reads by how much (in decibels), so it can be undone for the controller's
+/// speaker, which has a slider of its own.
+struct SpeakerVolume(Option<IAudioEndpointVolume>);
+
+impl SpeakerVolume {
+    fn of(device: &IMMDevice) -> Self {
+        let volume: Option<IAudioEndpointVolume> = unsafe { device.Activate(CLSCTX_ALL, None).ok() };
+        // A device with a volume control of its own is recorded before it.
+        SpeakerVolume(volume.filter(|v| unsafe { v.QueryHardwareSupport().is_ok_and(|support| support & 1 == 0) }))
+    }
+
+    /// How much to amplify the recording to get the sound at full strength.
+    fn make_up(&self) -> f32 {
+        let decibels = self.0.as_ref().and_then(|v| unsafe { v.GetMasterVolumeLevel().ok() });
+        decibels.map_or(1.0, make_up)
+    }
+}
+
+fn make_up(decibels: f32) -> f32 {
+    // Near silence there is nothing left worth amplifying.
+    10f32.powf(-decibels / 20.0).clamp(1.0, 32.0)
+}
+
 /// Where the PC's sound goes. Changing any of this restarts the streams.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Route {
@@ -641,6 +673,8 @@ pub struct Route {
     pub haptics: bool,
     pub speaker: bool,   // Bluetooth only: over USB, Windows has a speaker device
     pub exclusive: bool, // the "Lowest delay" switch
+    /// Which pretend controller to hand the sound to, so a new one restarts this.
+    pub bridge: Option<usize>,
 }
 
 /// Whatever the PC plays, sent on to the controller: bass to the haptic
@@ -677,7 +711,7 @@ impl SoundHaptics {
         let ready = ready_tx.clone();
         let output = spawn(Box::new(move |shared| {
             if route.bluetooth {
-                return send_wireless(&shared, route, &target.path, &ready);
+                return send_wireless(&shared, route, &target, &ready);
             }
             let render = match open_controller_output(route.exclusive, target.container.as_deref()) {
                 Ok(r) => r,
@@ -744,7 +778,14 @@ impl SoundHaptics {
             let capture_rate = capture.rate;
             let mut low = LowPass::new(160.0, capture.rate);
             let mut resample = Resampler::new(capture.rate, RATE);
+            let volume = SpeakerVolume::of(&device);
+            let (mut loud, mut look_at) = (1.0, std::time::Instant::now());
             while !shared.stop.load(Ordering::Relaxed) {
+                if std::time::Instant::now() >= look_at {
+                    look_at = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                    // Headphones are left as they were: they sit right on your ears.
+                    loud = if shared.headphones.load(Ordering::Relaxed) { 1.0 } else { volume.make_up() };
+                }
                 if let Some(p) = &pacer {
                     p.top_up(&mut |_, _| {})?;
                 }
@@ -755,7 +796,8 @@ impl SoundHaptics {
                     for frame in data.chunks(channels) {
                         let stereo = [frame[0], frame[(channels > 1) as usize]];
                         let bass = low.apply(stereo);
-                        resample.push([stereo[0], stereo[1], bass[0], bass[1]], |s| ring.push_back(s));
+                        let heard = stereo.map(|v| (v * loud).clamp(-1.0, 1.0));
+                        resample.push([heard[0], heard[1], bass[0], bass[1]], |s| ring.push_back(s));
                     }
                     let excess = ring.len().saturating_sub(RATE as usize / 20);
                     ring.drain(..excess);
@@ -817,10 +859,10 @@ impl Drop for SoundHaptics {
 fn send_wireless(
     shared: &HapticShared,
     route: Route,
-    path: &CStr,
+    target: &Target,
     ready: &std::sync::mpsc::Sender<Result<f32>>,
 ) -> Result<()> {
-    let opened = crate::device::hid().and_then(|mut api| DualSense::open_writer(&mut api, Some(path)));
+    let opened = crate::device::hid().and_then(|mut api| DualSense::open_writer(&mut api, Some(&target.path)));
     let pad = match opened {
         Ok(pad) => pad,
         Err(e) => {
@@ -856,6 +898,21 @@ fn send_wireless(
         let speaker = route.speaker.then(|| shared.headphones.load(Ordering::Relaxed));
         Some((block, speaker))
     };
+    if let Some(bridge) = &target.bridge {
+        // It is already sending to this controller: hand it the sound to mix in.
+        let mut due = std::time::Instant::now();
+        while let Some((block, _)) = next() {
+            if quiet.get() < QUIET_BLOCKS {
+                bridge.mirror(&block);
+            }
+            due += bt_audio::PERIOD;
+            match due.checked_duration_since(std::time::Instant::now()) {
+                Some(wait) => thread::sleep(wait),
+                None => due = std::time::Instant::now(),
+            }
+        }
+        return Ok(());
+    }
     let buffer = if route.exclusive { bt_audio::LOWEST_DELAY } else { bt_audio::SAFE_DELAY };
     bt_audio::stream(buffer, next, |report| if quiet.get() < QUIET_BLOCKS { pad.write_report(report) } else { Ok(()) })
 }
@@ -967,6 +1024,13 @@ mod tests {
         assert!(!audible(&[[0.0002, 0.0, 0.003, 0.0]]));
         assert!(audible(&[[0.0; 4], [0.0, 0.01, 0.0, 0.0]]));
         assert!(audible(&[[0.0, 0.0, 0.0, -0.05]]));
+    }
+
+    #[test]
+    fn the_speaker_volume_is_undone() {
+        assert_eq!(make_up(0.0), 1.0);
+        assert!((make_up(-20.0) - 10.0).abs() < 0.01);
+        assert_eq!(make_up(-96.0), 32.0);
     }
 
     #[test]
