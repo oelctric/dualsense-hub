@@ -1267,7 +1267,9 @@ pub fn start(shared: Arc<Shared>) -> JoinHandle<()> {
         thread::spawn(move || watched.watch_games());
         let updates = shared.clone();
         thread::spawn(move || updates.watch_updates());
-        let mut hidhide = HidHide::new(&shared.folder);
+        system::allow_me();
+        let every_copy = std::env::var_os("LOCALAPPDATA").map(|v| Path::new(&v).join("DualSense Hub"));
+        let mut hidhide = HidHide::new(every_copy.as_deref().unwrap_or(&shared.folder), &shared.folder);
         let _ = hidhide.unhide(); // left over from a crash or forced shutdown
         let mut manager = Manager {
             shared: shared.clone(),

@@ -274,6 +274,16 @@ pub struct HidHide {
     pub hidden: Vec<String>,
     was_cloaked: bool,
     marker: PathBuf,
+    /// Where versions up to 1.2.1 kept it: next to the program.
+    old_marker: PathBuf,
+}
+
+/// Let this copy of the app see hidden controllers. Without this, a controller
+/// that another copy left hidden would be invisible to it.
+pub fn allow_me() {
+    if let (true, Ok(me)) = (Path::new(HIDHIDE).exists(), std::env::current_exe()) {
+        let _ = run(HIDHIDE, &["--app-reg", &me.to_string_lossy()]);
+    }
 }
 
 pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -290,14 +300,17 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 impl HidHide {
-    pub fn new(folder: &Path) -> Self {
-        let marker = folder.join("hidden.json");
-        let saved: Value = std::fs::read(&marker).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    /// `shared` is the same for every copy of the app, so that any copy can undo
+    /// what another left behind. `beside` is the folder of this program.
+    pub fn new(shared: &Path, beside: &Path) -> Self {
+        let (marker, old_marker) = (shared.join("hidden.json"), beside.join("hidden.json"));
+        let saved = std::fs::read(&marker).or_else(|_| std::fs::read(&old_marker));
+        let saved: Value = saved.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let hidden = saved["devices"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        HidHide { hidden, was_cloaked: saved["was_cloaked"].as_bool().unwrap_or(false), marker }
+        HidHide { hidden, was_cloaked: saved["was_cloaked"].as_bool().unwrap_or(false), marker, old_marker }
     }
 
     /// `present` names the connected controllers. (Asking HidHide to list them
@@ -323,6 +336,9 @@ impl HidHide {
 
     fn save(&self) -> Result<(), String> {
         let data = serde_json::json!({"devices": self.hidden, "was_cloaked": self.was_cloaked});
+        if let Some(folder) = self.marker.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
         std::fs::write(&self.marker, data.to_string()).map_err(|e| e.to_string())
     }
 
@@ -338,6 +354,7 @@ impl HidHide {
         }
         self.hidden.clear();
         let _ = std::fs::remove_file(&self.marker);
+        let _ = std::fs::remove_file(&self.old_marker);
         Ok(())
     }
 }
@@ -381,6 +398,19 @@ pub fn set_autostart_to(enabled: bool, program: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_copy_finds_what_another_left_hidden() {
+        let base = std::env::temp_dir().join(format!("ds5hub-hide-{}", std::process::id()));
+        let (shared, beside) = (base.join("shared"), base.join("beside"));
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(beside.join("hidden.json"), r#"{"devices":["old"],"was_cloaked":true}"#).unwrap();
+        assert_eq!(super::HidHide::new(&shared, &beside).hidden, ["old"]);
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("hidden.json"), r#"{"devices":["new"]}"#).unwrap();
+        assert_eq!(super::HidHide::new(&shared, &beside).hidden, ["new"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     use super::*;
     use crate::protocol::Touch;
 

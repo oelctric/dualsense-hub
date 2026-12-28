@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "dualsense-hub"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "crc32fast",
  "hidapi",

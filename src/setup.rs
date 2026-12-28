@@ -129,7 +129,8 @@ fn close_running() -> Option<PathBuf> {
         let process = OpenProcess(rights, false, owner).ok()?;
         let path = games::program_of(owner);
         let _ = PostMessageW(Some(app), window::QUIT, WPARAM(0), LPARAM(0));
-        if WaitForSingleObject(process, 6000) != WAIT_OBJECT_0 {
+        // Quitting can take a while: it has controllers to unhide first.
+        if WaitForSingleObject(process, 20_000) != WAIT_OBJECT_0 {
             // An older copy: let it tidy up as if Windows were shutting down, then stop it.
             SendMessageTimeoutW(app, WM_ENDSESSION, WPARAM(1), LPARAM(0), SMTO_ABORTIFHUNG, 6000, None);
             let _ = TerminateProcess(process, 0);
