@@ -1,6 +1,6 @@
 [package]
 name = "dualsense-hub"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 
 [[bin]]
@@ -42,6 +42,8 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

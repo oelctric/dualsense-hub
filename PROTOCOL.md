@@ -107,6 +107,16 @@ Source: the SAxense and DS5Dongle projects. Code: `src/bt_audio.rs`.
 The controller plays each 10 ms Opus frame in 10.67 ms, so 512 source samples are
 squeezed into 480 before encoding.
 
+### Two blocks in one report
+
+Report 0x39 (547 bytes) carries two speaker blocks and no vibration. Tried on a real
+controller: bytes 1-10 as above (the counter goes up by 2), then two speaker blocks of 202
+bytes from byte 11, one report every 21.3 ms. The Opus frame must be 200 bytes; 192 crackles.
+
+The radio is short of turns, not of room. It took about 230 reports a second at any size
+from 142 to 398 bytes, but only about 60 in bad moments, and single blocks need 94. A report
+can also be held up for 20 ms, so the next ones are sent without waiting for it.
+
 ### Microphone over Bluetooth
 
 - On: report 0x32 (142 bytes) with bytes 2-4 = 0x91, 1, 0x03 (off: last byte 0x02).

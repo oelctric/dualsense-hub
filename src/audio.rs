@@ -29,7 +29,7 @@ use std::ffi::CString;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_ContainerId;
 use windows::Win32::Foundation::PROPERTYKEY;
 
-use crate::device::DualSense;
+use crate::device::SoundPipe;
 
 pub const RATE: u32 = 48_000;
 
@@ -799,7 +799,7 @@ impl SoundHaptics {
                         let heard = stereo.map(|v| (v * loud).clamp(-1.0, 1.0));
                         resample.push([heard[0], heard[1], bass[0], bass[1]], |s| ring.push_back(s));
                     }
-                    let excess = ring.len().saturating_sub(RATE as usize / 20);
+                    let excess = ring.len().saturating_sub(RATE as usize / 10);
                     ring.drain(..excess);
                 })?;
             }
@@ -862,9 +862,9 @@ fn send_wireless(
     target: &Target,
     ready: &std::sync::mpsc::Sender<Result<f32>>,
 ) -> Result<()> {
-    let opened = crate::device::hid().and_then(|mut api| DualSense::open_writer(&mut api, Some(&target.path)));
-    let pad = match opened {
-        Ok(pad) => pad,
+    let opened = crate::device::hid().and_then(|mut api| SoundPipe::open(&mut api, Some(&target.path)));
+    let mut pipe = match opened {
+        Ok(pipe) => pipe,
         Err(e) => {
             let _ = ready.send(Err(e.clone()));
             return Err(e);
@@ -874,14 +874,14 @@ fn send_wireless(
     // Blocks in a row with nothing to feel or hear. The radio is shared and the
     // link drops easily, so after half a second of that nothing is sent.
     let quiet = std::cell::Cell::new(0u32);
-    let next = || {
+    let next = |behind: usize| {
         if shared.stop.load(Ordering::Relaxed) {
             return None;
         }
         let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
         let mut block = vec![[0.0; 4]; bt_audio::BLOCK];
         let mut ring = shared.ring.lock().unwrap();
-        let keep = shared.packet.load(Ordering::Relaxed) as usize + bt_audio::BLOCK + (RATE / 500) as usize;
+        let keep = shared.packet.load(Ordering::Relaxed) as usize + bt_audio::BLOCK + (RATE / 500) as usize + behind;
         let extra = ring.len().saturating_sub(keep);
         ring.drain(..extra);
         for frame in &mut block {
@@ -900,21 +900,17 @@ fn send_wireless(
     };
     if let Some(bridge) = &target.bridge {
         // It is already sending to this controller: hand it the sound to mix in.
-        let mut due = std::time::Instant::now();
-        while let Some((block, _)) = next() {
+        let mut pace = bt_audio::Pace::new();
+        while let Some((block, _)) = next(pace.behind()) {
             if quiet.get() < QUIET_BLOCKS {
                 bridge.mirror(&block);
             }
-            due += bt_audio::PERIOD;
-            match due.checked_duration_since(std::time::Instant::now()) {
-                Some(wait) => thread::sleep(wait),
-                None => due = std::time::Instant::now(),
-            }
+            pace.wait();
         }
         return Ok(());
     }
     let buffer = if route.exclusive { bt_audio::LOWEST_DELAY } else { bt_audio::SAFE_DELAY };
-    bt_audio::stream(buffer, next, |report| if quiet.get() < QUIET_BLOCKS { pad.write_report(report) } else { Ok(()) })
+    bt_audio::stream(buffer, next, |report| if quiet.get() < QUIET_BLOCKS { pipe.send(report) } else { Ok(()) })
 }
 
 /// About half a second of Bluetooth blocks.

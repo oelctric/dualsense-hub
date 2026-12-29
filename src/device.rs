@@ -5,12 +5,18 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use hidapi::{BusType, HidApi, HidDevice};
 use serde_json::{json, Value};
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCSTR, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent,
     CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROPTYPE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileA, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::protocol::{self as p, Calibration, Output, State};
 
@@ -24,7 +30,7 @@ pub struct DualSense {
 
 type Result<T> = std::result::Result<T, String>;
 
-fn text<T>(r: hidapi::HidResult<T>) -> Result<T> {
+fn text<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| e.to_string())
 }
 
@@ -247,5 +253,111 @@ impl DualSense {
             "firmware_version": format!("0x{:08X}", le32(28)),
             "update_version": format!("0x{:04X}", u16::from_le_bytes([fw[44], fw[45]])),
         }))
+    }
+}
+
+// ------------------------------------------------------------- sound pipe ----
+
+/// Windows wants every report to a wireless pad at the size of its longest one.
+const LONGEST_REPORT: usize = 547;
+/// Reports that may be on their way at once: about 85 ms of sound.
+const ON_THE_WAY: usize = 8;
+
+struct Slot {
+    data: [u8; LONGEST_REPORT],
+    state: OVERLAPPED,
+    busy: bool,
+}
+
+/// Sends sound to a wireless pad without waiting for each report to arrive. The
+/// radio often holds one for 20 ms, twice the time a report lasts, so sending
+/// them one by one falls behind even though the link has room for all of them.
+pub struct SoundPipe {
+    file: HANDLE,
+    // Boxed: Windows writes to a slot while its report is on the way.
+    slots: Vec<Box<Slot>>,
+    next: usize,
+}
+
+// The handle and the slots are only ever used by the thread that owns the pipe.
+unsafe impl Send for SoundPipe {}
+
+impl SoundPipe {
+    /// Without a path, the first wireless pad.
+    pub fn open(api: &mut HidApi, path: Option<&CStr>) -> Result<SoundPipe> {
+        let found = list(api)
+            .into_iter()
+            .find(|pad| pad.bluetooth && path.is_none_or(|p| p == pad.path.as_c_str()))
+            .ok_or("No DualSense on Bluetooth.")?;
+        let file = text(unsafe {
+            CreateFileA(
+                PCSTR(found.path.as_ptr().cast()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        })?;
+        let mut pipe = SoundPipe { file, slots: Vec::new(), next: 0 };
+        for _ in 0..ON_THE_WAY {
+            let event = text(unsafe { CreateEventW(None, true, false, None) })?;
+            let state = OVERLAPPED { hEvent: event, ..Default::default() };
+            pipe.slots.push(Box::new(Slot { data: [0; LONGEST_REPORT], state, busy: false }));
+        }
+        Ok(pipe)
+    }
+
+    /// Wait until the report in this slot has gone out.
+    fn finish(&mut self, slot: usize, ms: u32) -> Result<()> {
+        let (file, slot) = (self.file, &mut *self.slots[slot]);
+        if !slot.busy {
+            return Ok(());
+        }
+        let mut sent = 0;
+        unsafe {
+            let mut done = GetOverlappedResultEx(file, &slot.state, &mut sent, ms, false);
+            if WaitForSingleObject(slot.state.hEvent, 0) != WAIT_OBJECT_0 {
+                // Stuck: take it back, so the slot is really free afterwards.
+                let _ = CancelIoEx(file, Some(&slot.state));
+                done = GetOverlappedResult(file, &slot.state, &mut sent, true);
+            }
+            slot.busy = false;
+            text(done)
+        }
+    }
+
+    /// Send a report on its way, in order. Only waits when too many still are.
+    pub fn send(&mut self, report: &[u8]) -> Result<()> {
+        let at = self.next;
+        self.next = (at + 1) % ON_THE_WAY;
+        self.finish(at, 1000)?;
+        let (file, slot) = (self.file, &mut *self.slots[at]);
+        let n = report.len().min(LONGEST_REPORT);
+        slot.data[..n].copy_from_slice(&report[..n]);
+        slot.data[n..].fill(0);
+        let started = unsafe { WriteFile(file, Some(&slot.data), None, Some(&mut slot.state)) };
+        match started {
+            Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => text(Err(e)),
+            _ => {
+                slot.busy = true;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for SoundPipe {
+    fn drop(&mut self) {
+        for i in 0..self.slots.len() {
+            let _ = self.finish((self.next + i) % self.slots.len(), 200);
+        }
+        unsafe {
+            for slot in &self.slots {
+                let _ = CloseHandle(slot.state.hEvent);
+            }
+            let _ = CloseHandle(self.file);
+        }
     }
 }

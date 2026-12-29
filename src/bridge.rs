@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use opus_pure::OpusDecoder;
 
 use crate::audio;
-use crate::bt_audio::{self, Frame, Packer, BLOCK, LOWEST_DELAY, PERIOD, SAFE_DELAY};
-use crate::device::DualSense;
+use crate::bt_audio::{self, Frame, Pace, Sender, BLOCK, CATCH_UP, LOWEST_DELAY, SAFE_DELAY};
+use crate::device::{DualSense, SoundPipe};
 use crate::engine::lock;
 use crate::protocol::{self as p, COMMON_LEN};
 use crate::system;
@@ -314,8 +314,7 @@ impl Device {
                     packet.actual = packet.length;
                 }
                 // Rather drop old sound than fall behind.
-                let excess = queue.len().saturating_sub(4800);
-                queue.drain(..excess);
+                keep_newest(&mut queue, BLOCK * (CATCH_UP as usize + 2));
                 drop(queue);
                 self.later(link, urb);
             }
@@ -379,12 +378,12 @@ impl Device {
     }
 
     /// Carry what programs play to the controller, only while there is something.
-    fn run_speaker(&self, pad: DualSense) {
-        let Ok(mut packer) = Packer::new(SAFE_DELAY) else { return };
+    fn run_speaker(&self, mut pipe: SoundPipe) {
+        let Ok(mut sender) = Sender::new(SAFE_DELAY) else { return };
         let (mut playing, mut copying) = (false, false);
         // Blocks left: of silence to send, and since each kind of sound was heard.
         let (mut quiet, mut spoken, mut shaking, mut echoed) = (0u32, 0u32, 0u32, 0u32);
-        let mut due = Instant::now();
+        let mut pace = Pace::new();
         let mut low = audio::LowPass::new(160.0, 48_000);
         while !self.stop.load(Ordering::Relaxed) {
             let taken: Option<Vec<[i16; 4]>> = {
@@ -435,21 +434,20 @@ impl Device {
                 (program, Some(copy)) => mix(program, copy, spoken > 0, shaking > 0),
                 (Some(program), None) => program,
                 (None, None) => {
+                    let _ = sender.flush(|report| pipe.send(report));
                     thread::sleep(Duration::from_millis(2));
-                    due = Instant::now();
+                    pace.restart();
                     continue;
                 }
             };
             let speaker = (spoken > 0 || echoed > 0).then(|| self.headphones.load(Ordering::Relaxed));
             (spoken, shaking, echoed) = (spoken.saturating_sub(1), shaking.saturating_sub(1), echoed.saturating_sub(1));
-            packer.set_buffer(self.buffer.load(Ordering::Relaxed));
-            if let Ok(report) = packer.report(&block, speaker) {
-                let _ = pad.write_report(&report);
-            }
-            due += PERIOD;
-            match due.checked_duration_since(Instant::now()) {
-                Some(wait) => thread::sleep(wait),
-                None => due = Instant::now(),
+            sender.set_buffer(self.buffer.load(Ordering::Relaxed));
+            let _ = sender.push(block, speaker, |report| pipe.send(report));
+            if !pace.wait() {
+                // Too late for what piled up: keep only the newest.
+                keep_newest(&mut lock(&self.speaker), BLOCK * 2);
+                keep_newest(&mut lock(&self.mirror), BLOCK * 2);
             }
         }
     }
@@ -499,8 +497,10 @@ impl Bridge {
         let open = || -> Result<DualSense, String> {
             DualSense::open_writer(&mut *crate::device::hid()?, Some(path))
         };
-        let (writer, speaker) = (open()?, open()?);
-        let device = Arc::new(Device::new(Some(writer), speaker.features()));
+        let writer = open()?;
+        let speaker = SoundPipe::open(&mut *crate::device::hid()?, Some(path))?;
+        let features = writer.features();
+        let device = Arc::new(Device::new(Some(writer), features));
         let listener = TcpListener::bind(("127.0.0.1", PORT.parse().unwrap_or(3241)))
             .and_then(|l| l.set_nonblocking(true).map(|_| l))
             .map_err(|e| format!("port {PORT}: {e}"))?;
@@ -531,9 +531,15 @@ impl Bridge {
             }
         });
         let clock = device.clone();
-        let clock = thread::spawn(move || clock.run_clock());
+        let clock = thread::spawn(move || {
+            audio::init_thread(true);
+            clock.run_clock()
+        });
         let sound = device.clone();
-        let sound = thread::spawn(move || sound.run_speaker(speaker));
+        let sound = thread::spawn(move || {
+            audio::init_thread(true); // a busy game must not hold the sound up
+            sound.run_speaker(speaker)
+        });
         *lock(&bridge.threads) = vec![accept, clock, sound];
 
         audio::init_thread(false);
@@ -636,9 +642,8 @@ impl Bridge {
     pub fn mirror(&self, block: &[Frame]) {
         let mut queue = lock(&self.device.mirror);
         queue.extend(block);
-        // Rather drop old sound than fall behind.
-        let excess = queue.len().saturating_sub(BLOCK * 3);
-        queue.drain(..excess);
+        // Room for what the sender still has to make up for, and no more.
+        keep_newest(&mut queue, BLOCK * (CATCH_UP as usize + 2));
     }
 }
 
@@ -646,6 +651,11 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn keep_newest<T>(queue: &mut VecDeque<T>, most: usize) {
+    let excess = queue.len().saturating_sub(most);
+    queue.drain(..excess);
 }
 
 /// A program's own sound wins; the PC's sound fills what it leaves silent. So a

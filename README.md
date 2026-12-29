@@ -124,6 +124,9 @@ over USB and 72 to 86 ms over Bluetooth with **Lowest delay** on. About 56 ms of
 controller. **Lowest delay** takes the controller's speaker for this app alone; turn it off if
 something else needs it or the sound crackles.
 
+Over Bluetooth, sound breaks up easily with **Lowest delay** on. With it off, the controller's speaker
+runs about 125 ms behind and rides out a busy radio, except while the controller also vibrates.
+
 ## Build it yourself
 
 Needs [Rust](https://rustup.rs).
