@@ -1,7 +1,9 @@
 //! Open a DualSense over USB or Bluetooth and talk to it.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use hidapi::{BusType, HidApi, HidDevice};
 use serde_json::{json, Value};
@@ -256,6 +258,76 @@ impl DualSense {
     }
 }
 
+// ---------------------------------------------------------------- courier ----
+
+type Common = [u8; p::COMMON_LEN];
+
+#[derive(Default)]
+struct Mail {
+    waiting: VecDeque<Common>,
+    closed: bool,
+}
+
+impl Mail {
+    /// A newer order for the same parts takes the place of one still waiting.
+    fn add(&mut self, order: Common) {
+        let parts = |c: &Common| (c[0], c[1], c[38]);
+        match self.waiting.back_mut() {
+            Some(last) if parts(last) == parts(&order) => *last = order,
+            _ => self.waiting.push_back(order),
+        }
+        if self.waiting.len() > 16 {
+            self.waiting.pop_front();
+        }
+    }
+}
+
+/// Delivers lights, triggers and rumble to a wireless pad on a thread of its own.
+/// A busy radio can hold one up for a good while, and whoever reads the buttons
+/// must never wait for that: a button let go meanwhile would seem held down.
+pub struct Courier {
+    mail: Arc<(Mutex<Mail>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Courier {
+    pub fn new(mut pad: DualSense) -> Courier {
+        let mail: Arc<(Mutex<Mail>, Condvar)> = Default::default();
+        let inbox = mail.clone();
+        let thread = thread::spawn(move || loop {
+            let order = {
+                let guard = inbox.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = inbox
+                    .1
+                    .wait_while(guard, |m| m.waiting.is_empty() && !m.closed)
+                    .unwrap_or_else(PoisonError::into_inner);
+                match guard.waiting.pop_front() {
+                    Some(order) => order,
+                    None => return, // closed, and everything is delivered
+                }
+            };
+            // If the pad has gone, the thread that reads it notices.
+            let _ = pad.send_common(order);
+        });
+        Courier { mail, thread: Some(thread) }
+    }
+
+    pub fn send(&self, order: Common) {
+        self.mail.0.lock().unwrap_or_else(PoisonError::into_inner).add(order);
+        self.mail.1.notify_one();
+    }
+}
+
+impl Drop for Courier {
+    fn drop(&mut self) {
+        self.mail.0.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.mail.1.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 // ------------------------------------------------------------- sound pipe ----
 
 /// Windows wants every report to a wireless pad at the size of its longest one.
@@ -359,5 +431,25 @@ impl Drop for SoundPipe {
             }
             let _ = CloseHandle(self.file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_order_replaces_only_its_own_kind() {
+        let order = |parts: u8, value: u8| {
+            let mut c = [0u8; p::COMMON_LEN];
+            (c[0], c[2]) = (parts, value);
+            c
+        };
+        let mut mail = Mail::default();
+        // Rumble on and off again, then triggers: the last rumble still arrives.
+        for (parts, value) in [(3, 200), (3, 90), (3, 0), (4, 1), (3, 5)] {
+            mail.add(order(parts, value));
+        }
+        assert_eq!(mail.waiting, [order(3, 0), order(4, 1), order(3, 5)]);
     }
 }

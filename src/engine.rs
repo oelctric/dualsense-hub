@@ -21,7 +21,7 @@ use crate::update;
 use crate::audio::{self, SoundHaptics};
 use crate::bt_audio;
 use crate::config::{Config, AUTO_DOTS};
-use crate::device::{self, DualSense, Found};
+use crate::device::{self, Courier, DualSense, Found};
 use crate::dsx::{self, Override};
 use crate::protocol::{self as p, Output, State};
 use crate::system::{self, GyroMouse, HidHide, TouchMouse, XboxBridge};
@@ -598,6 +598,8 @@ struct Player {
     number: usize,
     stop: Arc<AtomicBool>,
     pad: DualSense,
+    /// Over Bluetooth, sending goes through this so that reading never waits.
+    courier: Option<Courier>,
     path: CString,
     container: Option<String>,
     xbox: Option<XboxBridge>,
@@ -612,6 +614,16 @@ struct Player {
 }
 
 impl Player {
+    fn send(&mut self, common: [u8; p::COMMON_LEN]) -> Result<(), String> {
+        match &self.courier {
+            Some(courier) => {
+                courier.send(common);
+                Ok(())
+            }
+            None => self.pad.send_common(common),
+        }
+    }
+
     fn error(&self, what: &'static str, message: Option<String>) {
         self.shared.error(self.number, what, message);
     }
@@ -803,7 +815,7 @@ impl Player {
                         audio: audio_settings(&cfg, state.headphones).filter(|_| self.pad.bluetooth && cfg.bt_speaker),
                         ..Default::default()
                     };
-                    self.pad.send(&calm)?;
+                    self.send(calm.common())?;
                 }
                 continue;
             }
@@ -857,7 +869,7 @@ impl Player {
             self.shared.pad(self.number, |pad| pad.lightbar = output.lightbar);
             // Re-send once a second in case another program overwrote us.
             if last_sent != Some(packed) || sent_at.elapsed() > Duration::from_secs(1) {
-                self.pad.send_common(packed)?;
+                self.send(packed)?;
                 (last_sent, sent_at) = (Some(packed), Instant::now());
             }
         }
@@ -868,7 +880,7 @@ impl Player {
         self.touch.release(&mut system::inject);
         self.haptics = None;
         self.xbox = None;
-        let _ = self.pad.send(&Output::default()); // triggers limp, motors off
+        let _ = self.send(Output::default().common()); // triggers limp, motors off
     }
 }
 
@@ -1008,6 +1020,10 @@ impl Manager {
     fn start(&mut self, found: &Found) -> Result<bool, String> {
         let pad = DualSense::open_found(&*device::hid()?, found)?;
         let info = pad.info()?;
+        let courier = match found.bluetooth {
+            true => Some(Courier::new(DualSense::open_writer(&mut *device::hid()?, Some(&found.path))?)),
+            false => None,
+        };
         // Windows can list a wireless pad that has gone quiet. Don't give it a
         // player number (or take over its cable) until it actually talks.
         if found.bluetooth && !(0..3).any(|_| matches!(pad.read(100), Ok(Some(_)))) {
@@ -1042,6 +1058,7 @@ impl Manager {
             number: player,
             stop: stop.clone(),
             pad,
+            courier,
             path: found.path.clone(),
             container,
             xbox: None,

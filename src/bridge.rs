@@ -19,9 +19,9 @@ use opus_pure::OpusDecoder;
 
 use crate::audio;
 use crate::bt_audio::{self, Frame, Pace, Sender, BLOCK, CATCH_UP, LOWEST_DELAY, SAFE_DELAY};
-use crate::device::{DualSense, SoundPipe};
+use crate::device::{Courier, DualSense, SoundPipe};
 use crate::engine::lock;
-use crate::protocol::{self as p, COMMON_LEN};
+use crate::protocol::COMMON_LEN;
 use crate::system;
 use crate::usb::{self, Command, Urb};
 
@@ -120,7 +120,9 @@ struct Mic {
 
 struct Device {
     /// Sends reports on to the real controller (none in tests).
-    writer: Mutex<Option<(DualSense, u8)>>,
+    courier: Option<Courier>,
+    /// Switches the microphone (none in tests).
+    writer: Mutex<Option<DualSense>>,
     features: Vec<(u8, Vec<u8>)>,
     gamepad: Mutex<Gamepad>,
     host: Mutex<[u8; COMMON_LEN]>,
@@ -146,12 +148,13 @@ struct Device {
 }
 
 impl Device {
-    fn new(writer: Option<DualSense>, features: Vec<(u8, Vec<u8>)>) -> Device {
+    fn new(courier: Option<Courier>, writer: Option<DualSense>, features: Vec<(u8, Vec<u8>)>) -> Device {
         let mut gamepad = Gamepad { report: [0; 64], fresh: false, waiting: VecDeque::new() };
         // Sticks centred, d-pad released, until the controller speaks.
         gamepad.report[..10].copy_from_slice(&[1, 128, 128, 128, 128, 0, 0, 0, 8, 0]);
         Device {
-            writer: Mutex::new(writer.map(|pad| (pad, 0))),
+            courier,
+            writer: Mutex::new(writer),
             features,
             gamepad: Mutex::new(gamepad),
             host: Mutex::new([0; COMMON_LEN]),
@@ -193,9 +196,8 @@ impl Device {
         let n = COMMON_LEN.min(data.len() - 1);
         common[..n].copy_from_slice(&data[1..1 + n]);
         remember(&mut lock(&self.host), &common);
-        if let Some((pad, seq)) = lock(&self.writer).as_mut() {
-            *seq = (*seq + 1) & 0x0F;
-            let _ = pad.write_report(&p::bt_report(&common, *seq));
+        if let Some(courier) = &self.courier {
+            courier.send(common);
         }
     }
 
@@ -204,7 +206,7 @@ impl Device {
             return;
         }
         *lock(&self.mic) = Mic::default();
-        if let Some((pad, _)) = lock(&self.writer).as_ref() {
+        if let Some(pad) = lock(&self.writer).as_ref() {
             let _ = bt_audio::set_mic(pad, on);
         }
     }
@@ -384,17 +386,26 @@ impl Device {
         // Blocks left: of silence to send, and since each kind of sound was heard.
         let (mut quiet, mut spoken, mut shaking, mut echoed) = (0u32, 0u32, 0u32, 0u32);
         let mut pace = Pace::new();
+        let (mut idle_speaker, mut idle_mirror) = (Idle::new(), Idle::new());
         let mut low = audio::LowPass::new(160.0, 48_000);
         while !self.stop.load(Ordering::Relaxed) {
             let taken: Option<Vec<[i16; 4]>> = {
                 let mut queue = lock(&self.speaker);
                 playing = queue.len() >= if playing { BLOCK } else { BLOCK * 2 };
-                playing.then(|| queue.drain(..BLOCK).collect())
+                playing.then(|| {
+                    let block = queue.drain(..BLOCK).collect();
+                    idle_speaker.trim(&mut queue);
+                    block
+                })
             };
             let copy: Option<Vec<Frame>> = {
                 let mut queue = lock(&self.mirror);
                 copying = queue.len() >= if copying { BLOCK } else { BLOCK * 2 };
-                copying.then(|| queue.drain(..BLOCK).collect())
+                copying.then(|| {
+                    let block = queue.drain(..BLOCK).collect();
+                    idle_mirror.trim(&mut queue);
+                    block
+                })
             };
             let audible = |v: &[[i16; 4]], from: usize| v.iter().any(|f| f[from].unsigned_abs() > 3 || f[from + 1].unsigned_abs() > 3);
             let program: Option<Vec<Frame>> = match taken {
@@ -500,7 +511,7 @@ impl Bridge {
         let writer = open()?;
         let speaker = SoundPipe::open(&mut *crate::device::hid()?, Some(path))?;
         let features = writer.features();
-        let device = Arc::new(Device::new(Some(writer), features));
+        let device = Arc::new(Device::new(Some(Courier::new(open()?)), Some(writer), features));
         let listener = TcpListener::bind(("127.0.0.1", PORT.parse().unwrap_or(3241)))
             .and_then(|l| l.set_nonblocking(true).map(|_| l))
             .map_err(|e| format!("port {PORT}: {e}"))?;
@@ -653,6 +664,31 @@ impl Drop for Bridge {
     }
 }
 
+/// Finds sound that only ever waits in a queue. What a hold-up left behind would
+/// otherwise make everything after it late, for as long as the sound goes on.
+struct Idle {
+    least: usize,
+    blocks: u32,
+}
+
+impl Idle {
+    fn new() -> Idle {
+        Idle { least: usize::MAX, blocks: 0 }
+    }
+
+    /// Look at the queue after each block taken; about every three seconds, drop
+    /// all but one block of what was never needed in that time.
+    fn trim<T>(&mut self, queue: &mut VecDeque<T>) {
+        self.least = self.least.min(queue.len());
+        self.blocks += 1;
+        if self.blocks == 280 {
+            let spare = self.least.saturating_sub(BLOCK);
+            queue.drain(..spare);
+            *self = Idle::new();
+        }
+    }
+}
+
 fn keep_newest<T>(queue: &mut VecDeque<T>, most: usize) {
     let excess = queue.len().saturating_sub(most);
     queue.drain(..excess);
@@ -687,6 +723,24 @@ mod tests {
         assert_eq!(mix(None, pc.clone(), false, false), pc);
     }
 
+    #[test]
+    fn sound_that_only_waits_is_dropped() {
+        let (mut idle, mut queue) = (Idle::new(), VecDeque::from(vec![0u8; BLOCK * 6]));
+        for _ in 0..279 {
+            idle.trim(&mut queue);
+        }
+        assert_eq!(queue.len(), BLOCK * 6);
+        idle.trim(&mut queue);
+        assert_eq!(queue.len(), BLOCK);
+        // A queue that sometimes runs low is left alone.
+        queue.extend(vec![0u8; BLOCK * 4]);
+        let mut idle = Idle { least: BLOCK / 2, blocks: 0 };
+        for _ in 0..280 {
+            idle.trim(&mut queue);
+        }
+        assert_eq!(queue.len(), BLOCK * 5);
+    }
+
     fn submit(to: &mut TcpStream, seq: u32, ep: u32, input: bool, length: u32, setup: [u8; 8]) {
         let mut out = Vec::new();
         for word in [1, seq, 0x10001, input as u32, ep, 0, length, 0, 0xFFFF_FFFF, 0] {
@@ -709,7 +763,7 @@ mod tests {
     /// no controller.
     #[test]
     fn answers_like_a_wired_controller() {
-        let device = Arc::new(Device::new(None, vec![(0x09, vec![9, 1, 2, 3])]));
+        let device = Arc::new(Device::new(None, None, vec![(0x09, vec![9, 1, 2, 3])]));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut pc = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         pc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

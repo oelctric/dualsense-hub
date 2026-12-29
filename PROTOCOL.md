@@ -109,9 +109,18 @@ squeezed into 480 before encoding.
 
 ### Two blocks in one report
 
-Report 0x39 (547 bytes) carries two speaker blocks and no vibration. Tried on a real
-controller: bytes 1-10 as above (the counter goes up by 2), then two speaker blocks of 202
-bytes from byte 11, one report every 21.3 ms. The Opus frame must be 200 bytes; 192 crackles.
+Report 0x39 (547 bytes) carries two blocks of each, one report every 21.3 ms. Bit 0x40 in
+the first byte of a section means "two blocks follow"; the size stays that of one. Tried on
+a real controller, both halves play. Bytes 1-10 are as above (the counter goes up by 2).
+
+| Bytes | Report 0x39 |
+|---|---|
+| 11-12 | 0xD2, 64 |
+| 13-140 | two haptic blocks |
+| 141-142 | 0xD3 speaker or 0xD6 headphones, 200 |
+| 143-542 | two Opus frames |
+
+The Opus frame must be 200 bytes; 192 crackles.
 
 The radio is short of turns, not of room. It took about 230 reports a second at any size
 from 142 to 398 bytes, but only about 60 in bad moments, and single blocks need 94. A report

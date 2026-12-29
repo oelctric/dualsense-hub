@@ -16,12 +16,11 @@ use crate::protocol::{self as p, bt_crc};
 pub const BLOCK: usize = 512;
 pub const PERIOD: Duration = Duration::from_nanos(10_666_667);
 const HAPTIC_FRAMES: usize = 32;
-/// The actuators take 8 bits: anything under half a step is silence to them.
-const FAINTEST_SHAKE: f32 = 0.5 / 127.0;
 const OPUS_FRAMES: usize = 480;
 const OPUS_BYTES: usize = 200;
-/// A speaker block: what it is, its size, the sound.
-const SPEAKER_BYTES: usize = 2 + OPUS_BYTES;
+const HAPTIC_BYTES: usize = HAPTIC_FRAMES * 2;
+/// Added to what a section is: it holds two blocks, one after the other.
+const TWICE: u8 = 0x40;
 // How much sound the controller stores before playing it. Measured delay from the
 // PC to the actuators: 32 = 76 ms, 48 = 99 ms, 255 = 234 ms. At 16 it sometimes cut out.
 // Heard from the speaker with two blocks to a report: 80 = 125 ms, 144 = 190 ms.
@@ -58,32 +57,29 @@ impl Packer {
     /// The next report. `speaker` is None for vibration only, otherwise
     /// Some(true) for headphones and Some(false) for the built-in speaker.
     pub fn report(&mut self, block: &[Frame], speaker: Option<bool>) -> Result<Vec<u8>, String> {
-        let at = |i: usize, c: usize| block.get(i).map_or(0.0, |f| f[c]);
         let (id, len) = if speaker.is_some() { (0x36, 398) } else { (0x32, 142) };
         let mut r = self.start(id, len, 1);
-        (r[11], r[12]) = (0x92, 64); // haptics block
-
-        // 512 frames down to 32: a plain average, the source is already only bass.
-        let step = BLOCK / HAPTIC_FRAMES;
-        for i in 0..HAPTIC_FRAMES {
-            for side in 0..2 {
-                let mean = (i * step..(i + 1) * step).map(|j| at(j, 2 + side)).sum::<f32>() / step as f32;
-                r[13 + i * 2 + side] = (mean * 127.0).round().clamp(-128.0, 127.0) as i8 as u8;
-            }
-        }
+        (r[11], r[12]) = (0x92, HAPTIC_BYTES as u8);
+        vibration(block, &mut r[13..77]);
         if let Some(headphones) = speaker {
-            self.speaker(block, headphones, &mut r[77..77 + SPEAKER_BYTES])?;
+            (r[77], r[78]) = (route(headphones), OPUS_BYTES as u8);
+            self.sound(block, &mut r[79..279])?;
         }
         Ok(sealed(r))
     }
 
-    /// Two blocks of speaker sound in one report. The radio is short of turns, not
-    /// of room: half as many reports get through where single ones break up.
-    /// There is no room left for vibration.
-    pub fn pair(&mut self, first: &[Frame], second: &[Frame], headphones: bool) -> Result<Vec<u8>, String> {
+    /// Two blocks in one report. The radio is short of turns, not of room: half as
+    /// many reports get through where single ones break up and hold up the buttons.
+    pub fn pair(&mut self, first: &[Frame], second: &[Frame], speaker: Option<bool>) -> Result<Vec<u8>, String> {
         let mut r = self.start(0x39, 547, 2);
-        self.speaker(first, headphones, &mut r[11..11 + SPEAKER_BYTES])?;
-        self.speaker(second, headphones, &mut r[11 + SPEAKER_BYTES..11 + SPEAKER_BYTES * 2])?;
+        (r[11], r[12]) = (0x92 | TWICE, HAPTIC_BYTES as u8); // the size is that of one block
+        vibration(first, &mut r[13..77]);
+        vibration(second, &mut r[77..141]);
+        if let Some(headphones) = speaker {
+            (r[141], r[142]) = (route(headphones) | TWICE, OPUS_BYTES as u8);
+            self.sound(first, &mut r[143..343])?;
+            self.sound(second, &mut r[343..543])?;
+        }
         Ok(sealed(r))
     }
 
@@ -100,11 +96,10 @@ impl Packer {
         r
     }
 
-    /// Write one block of sound for the speaker or the headphones to `out`.
-    fn speaker(&mut self, block: &[Frame], headphones: bool, out: &mut [u8]) -> Result<(), String> {
+    /// Write one block of sound for the speaker or the headphones to `out`. It has
+    /// to be `OPUS_BYTES` long: the pad takes no other size.
+    fn sound(&mut self, block: &[Frame], out: &mut [u8]) -> Result<(), String> {
         let at = |i: usize, c: usize| block.get(i).map_or(0.0, |f| f[c]);
-        out[0] = 0x80 | if headphones { 0x16 } else { 0x13 };
-        out[1] = OPUS_BYTES as u8; // the pad takes no other size
         // The pad plays 480 samples in 10.67 ms, so squeeze 512 into 480.
         let mut pcm = [0f32; OPUS_FRAMES * 2];
         for (j, out) in pcm.chunks_mut(2).enumerate() {
@@ -114,7 +109,24 @@ impl Packer {
                 out[c] = at(i, c) + (at(i + 1, c) - at(i, c)) * t;
             }
         }
-        self.encoder.encode(&pcm, OPUS_FRAMES, &mut out[2..]).map(|_| ()).map_err(|e| format!("Opus: {e}"))
+        self.encoder.encode(&pcm, OPUS_FRAMES, out).map(|_| ()).map_err(|e| format!("Opus: {e}"))
+    }
+}
+
+/// Where a sound section plays.
+fn route(headphones: bool) -> u8 {
+    0x80 | if headphones { 0x16 } else { 0x13 }
+}
+
+/// Write one block of vibration to `out`: 512 frames down to 32 with a plain
+/// average, the source is already only bass.
+fn vibration(block: &[Frame], out: &mut [u8]) {
+    let step = BLOCK / HAPTIC_FRAMES;
+    for i in 0..HAPTIC_FRAMES {
+        for side in 0..2 {
+            let sum: f32 = (i * step..(i + 1) * step).map(|j| block.get(j).map_or(0.0, |f| f[2 + side])).sum();
+            out[i * 2 + side] = (sum / step as f32 * 127.0).round().clamp(-128.0, 127.0) as i8 as u8;
+        }
     }
 }
 
@@ -126,12 +138,12 @@ fn sealed(mut r: Vec<u8>) -> Vec<u8> {
     r
 }
 
-/// Decides what goes into each report: two blocks of plain sound together, or one
-/// alone as soon as there is vibration, or when every millisecond counts.
+/// Decides what goes into each report: two blocks, or one alone when every
+/// millisecond counts.
 pub struct Sender {
     packer: Packer,
-    /// Sound waiting for a second block, and whether it is for the headphones.
-    held: Option<(Vec<Frame>, bool)>,
+    /// A block waiting for a second one, and where its sound plays.
+    held: Option<(Vec<Frame>, Option<bool>)>,
 }
 
 impl Sender {
@@ -150,23 +162,18 @@ impl Sender {
         speaker: Option<bool>,
         mut write: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        // Windows adds a faint hiss to silent channels; the actuators can't play it.
-        let still = block.iter().all(|f| f[2].abs().max(f[3].abs()) < FAINTEST_SHAKE);
-        match speaker {
-            Some(headphones) if still && self.packer.buffer > LOWEST_DELAY => match self.held.take() {
-                Some((first, before)) if before == headphones => write(&self.packer.pair(&first, &block, headphones)?),
-                Some((first, before)) => {
-                    self.held = Some((block, headphones));
-                    write(&self.packer.report(&first, Some(before))?)
+        if self.packer.buffer <= LOWEST_DELAY {
+            self.flush(&mut write)?;
+            return write(&self.packer.report(&block, speaker)?);
+        }
+        match self.held.take() {
+            Some((first, before)) if before == speaker => write(&self.packer.pair(&first, &block, speaker)?),
+            held => {
+                self.held = Some((block, speaker));
+                match held {
+                    Some((first, before)) => write(&self.packer.report(&first, before)?),
+                    None => Ok(()),
                 }
-                None => {
-                    self.held = Some((block, headphones));
-                    Ok(())
-                }
-            },
-            _ => {
-                self.flush(&mut write)?;
-                write(&self.packer.report(&block, speaker)?)
             }
         }
     }
@@ -174,7 +181,7 @@ impl Sender {
     /// Send what is still waiting for a second block.
     pub fn flush(&mut self, mut write: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
         match self.held.take() {
-            Some((block, headphones)) => write(&self.packer.report(&block, Some(headphones))?),
+            Some((block, speaker)) => write(&self.packer.report(&block, speaker)?),
             None => Ok(()),
         }
     }
@@ -377,9 +384,8 @@ mod tests {
     }
 
     #[test]
-    fn plain_sound_travels_in_pairs_and_vibration_alone() {
-        let sound = |v: f32| vec![[0.1, 0.1, v, v]; BLOCK];
-        let reports = |buffer: u8, blocks: Vec<Vec<Frame>>| {
+    fn blocks_travel_in_pairs() {
+        let reports = |buffer: u8, blocks: &[Option<bool>]| {
             let (mut sender, mut sent) = (Sender::new(buffer).unwrap(), Vec::new());
             let mut write = |r: &[u8]| {
                 let end = r.len() - 4;
@@ -387,28 +393,28 @@ mod tests {
                 sent.push((r[0], r.len(), r[10]));
                 Ok(())
             };
-            for block in blocks {
-                sender.push(block, Some(false), &mut write).unwrap();
+            for &speaker in blocks {
+                sender.push(vec![[0.1; 4]; BLOCK], speaker, &mut write).unwrap();
             }
             sender.flush(&mut write).unwrap();
             sent
         };
         // The last number counts blocks, so the controller sees none missing.
-        let mixed = vec![sound(0.0), sound(0.0001), sound(0.0), sound(0.5), sound(0.0)];
-        assert_eq!(reports(SAFE_DELAY, mixed), [(0x39, 547, 0), (0x36, 398, 2), (0x36, 398, 3), (0x36, 398, 4)]);
-        assert_eq!(reports(LOWEST_DELAY, vec![sound(0.0); 2]), [(0x36, 398, 0), (0x36, 398, 1)]);
+        let mixed = [Some(false), Some(false), Some(false), None, None, None];
+        assert_eq!(reports(SAFE_DELAY, &mixed), [(0x39, 547, 0), (0x36, 398, 2), (0x39, 547, 3), (0x32, 142, 5)]);
+        assert_eq!(reports(LOWEST_DELAY, &[Some(false); 2]), [(0x36, 398, 0), (0x36, 398, 1)]);
     }
 
     #[test]
     fn a_pair_holds_two_whole_blocks() {
         let mut packer = Packer::new(SAFE_DELAY).unwrap();
         let mut decoder = opus_decoder::OpusDecoder::new(48_000, 2).unwrap();
-        let samples = tone(1000.0, BLOCK * 2, 0);
-        let r = packer.pair(&samples[..BLOCK], &samples[BLOCK..], true).unwrap();
-        for at in [11, 213] {
-            assert_eq!(r[at..at + 2], [0x96, 200]);
+        let r = packer.pair(&[[0.1, 0.1, 1.0, -1.0]; BLOCK], &[[0.1, 0.1, -1.0, 1.0]; BLOCK], Some(true)).unwrap();
+        assert_eq!((r[11], r[12], r[141], r[142]), (0xD2, 64, 0xD6, 200));
+        assert!(r[13..77].chunks(2).all(|p| p == [127, 0x81]) && r[77..141].chunks(2).all(|p| p == [0x81, 127]));
+        for at in [143, 343] {
             let mut pcm = vec![0f32; 5760 * 2];
-            assert_eq!(decoder.decode_float(&r[at + 2..at + 202], &mut pcm, false).unwrap(), OPUS_FRAMES);
+            assert_eq!(decoder.decode_float(&r[at..at + 200], &mut pcm, false).unwrap(), OPUS_FRAMES);
         }
     }
 
@@ -442,7 +448,7 @@ mod tests {
         )
         .unwrap();
         let ms = started.elapsed().as_millis();
-        assert_eq!(sent, 50);
+        assert_eq!(sent, 25);
         // Never faster than the pace; the upper bound is loose for a busy PC.
         assert!((500..1500).contains(&ms), "{ms} ms");
     }
