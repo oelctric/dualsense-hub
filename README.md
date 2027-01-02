@@ -56,6 +56,18 @@ disconnect the controller, and it moves back to your speakers. Over Bluetooth th
 and mic for every program** switched on. Programs you have pointed at a particular speaker stay
 there. Switch it off with **Headphones replace the TV** on the **Sound** page.
 
+## TV and controller speaker together
+
+The controller's speaker plays along with your normal speakers, over Bluetooth. By default it plays
+**Game only**: chat, music and browser sound stay on your speakers, and with no game running the
+controller is quiet. Choose **Everything** to copy the whole PC. Needs Windows 10 version 2004 or
+newer.
+
+A program counts as a game if it is in a game library folder (Steam, Epic, GOG and others) or if
+Windows' own Game Bar knows it. If yours is not found, the **Sound** page lists the programs that are
+playing sound: click your game once and it is remembered by its file name. With several open, it is the one you last had in front. While a game
+plays this way, **Feel any game or music** also follows only that game.
+
 ## Using it
 
 Closing the window keeps it running as an icon by the clock, so your trigger and light settings
@@ -70,9 +82,11 @@ stay on. To stop it, press **Quit**, or right-click the icon. Keys 1 to 6 switch
 
 ### Hands off by itself
 
-While a game with its own PS5 support is running, the app leaves the controller to the game. The one
-exception is **TV and controller speaker together**: your PC's sound keeps playing on the controller
-speaker. It recognises such a game by Sony's controller library (`libScePad.dll`) or
+While a game with its own PS5 support is running, the app leaves the triggers, lights and vibration to
+the game. Your **Volume**, **Mic volume**, **Game vibration** and trigger **Force** still count, and
+**TV and controller speaker together** keeps playing. With **Speaker and mic for every program** on,
+your settings are applied to everything the game sends. Without it, a game can set its own volume
+after you, and its vibration can only be turned down. The app recognises such a game by Sony's controller library (`libScePad.dll`) or
 its trigger command names inside the game's program, and only reads files on disk to do it. It
 cannot spot every game.
 

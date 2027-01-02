@@ -21,7 +21,7 @@ use crate::audio;
 use crate::bt_audio::{self, Frame, Pace, Sender, BLOCK, CATCH_UP, LOWEST_DELAY, SAFE_DELAY};
 use crate::device::{Courier, DualSense, SoundPipe};
 use crate::engine::lock;
-use crate::protocol::COMMON_LEN;
+use crate::protocol::{Audio, Output, COMMON_LEN};
 use crate::system;
 use crate::usb::{self, Command, Urb};
 
@@ -65,6 +65,42 @@ fn remember(host: &mut [u8; COMMON_LEN], report: &[u8; COMMON_LEN]) {
         host[2..4].copy_from_slice(&report[2..4]);
         if report[2] | report[3] != 0 {
             host[0] |= report[0] & 0x03;
+        }
+    }
+}
+
+/// What you chose in the app, which goes for what programs send as well.
+#[derive(Clone, Copy)]
+pub struct Wishes {
+    /// How strong vibration is: 1 = as the program sent it.
+    pub vibration: f32,
+    /// Volumes, unless the app leaves sound alone.
+    pub audio: Option<Audio>,
+    /// You picked the speaker or the headphones yourself.
+    pub route: bool,
+}
+
+impl Default for Wishes {
+    fn default() -> Self {
+        Wishes { vibration: 1.0, audio: None, route: false }
+    }
+}
+
+/// Apply them to a program's report. Only the parts it sets are touched.
+fn tune(report: &mut [u8; COMMON_LEN], wishes: &Wishes) {
+    if report[2] | report[3] != 0 {
+        for motor in &mut report[2..4] {
+            *motor = (*motor as f32 * wishes.vibration).min(255.0) as u8;
+        }
+        if report[2] | report[3] == 0 {
+            report[0] &= !0x03; // its flags would silence the fine vibration
+        }
+    }
+    if let Some(audio) = wishes.audio {
+        let mine = Output { audio: Some(audio), ..Default::default() }.common();
+        report[4..7].copy_from_slice(&mine[4..7]);
+        if wishes.route {
+            report[7] = mine[7];
         }
     }
 }
@@ -126,6 +162,7 @@ struct Device {
     features: Vec<(u8, Vec<u8>)>,
     gamepad: Mutex<Gamepad>,
     host: Mutex<[u8; COMMON_LEN]>,
+    wishes: Mutex<Wishes>,
     /// (which control) -> the value Windows last set.
     controls: Mutex<HashMap<(u16, u16), Vec<u8>>>,
     alternates: Mutex<[u8; 4]>,
@@ -158,6 +195,7 @@ impl Device {
             features,
             gamepad: Mutex::new(gamepad),
             host: Mutex::new([0; COMMON_LEN]),
+            wishes: Default::default(),
             controls: Default::default(),
             alternates: Default::default(),
             speaker: Default::default(),
@@ -196,6 +234,7 @@ impl Device {
         let n = COMMON_LEN.min(data.len() - 1);
         common[..n].copy_from_slice(&data[1..1 + n]);
         remember(&mut lock(&self.host), &common);
+        tune(&mut common, &lock(&self.wishes));
         if let Some(courier) = &self.courier {
             courier.send(common);
         }
@@ -418,6 +457,7 @@ impl Device {
                     let shake = f32::from_bits(self.shake.load(Ordering::Relaxed));
                     // Leave the vibration alone when the program drives it itself.
                     let own = audible(&samples, 2);
+                    let vibration = lock(&self.wishes).vibration;
                     if own {
                         shaking = 90;
                     }
@@ -426,6 +466,8 @@ impl Device {
                         if shake > 0.0 && !own {
                             let bass = low.apply([out[0], out[1]]);
                             (out[2], out[3]) = ((bass[0] * shake).clamp(-1.0, 1.0), (bass[1] * shake).clamp(-1.0, 1.0));
+                        } else {
+                            (out[2], out[3]) = ((out[2] * vibration).clamp(-1.0, 1.0), (out[3] * vibration).clamp(-1.0, 1.0));
                         }
                         (out[0], out[1]) = (out[0] * volume, out[1] * volume);
                         out
@@ -628,7 +670,13 @@ impl Bridge {
 
     /// Lay what programs set over the app's own report.
     pub fn overlay(&self, report: &mut [u8; COMMON_LEN]) {
-        overlay_on(&lock(&self.device.host), report);
+        let mut host = *lock(&self.device.host);
+        tune(&mut host, &lock(&self.device.wishes));
+        overlay_on(&host, report);
+    }
+
+    pub fn set_wishes(&self, wishes: Wishes) {
+        *lock(&self.device.wishes) = wishes;
     }
 
     /// Give the lights and triggers back to the app's settings.
@@ -799,6 +847,28 @@ mod tests {
 
         drop(pc);
         let _ = server.join().unwrap();
+    }
+
+    #[test]
+    fn your_volume_and_vibration_go_for_games_too() {
+        let audio = Audio { speaker: true, speaker_volume: 70, headphone_volume: 20, mic_volume: 30, mic_cleanup: false };
+        let mut game = [0u8; COMMON_LEN];
+        game[0] = 0x04 | 0x03 | 0x20 | 0x80; // right trigger, rumble, speaker volume, routing
+        (game[2], game[3], game[5], game[7]) = (100, 200, 0x64, 0x20);
+        game[10..21].fill(7);
+
+        let mut half = game;
+        tune(&mut half, &Wishes { vibration: 0.5, audio: Some(audio), route: false });
+        assert_eq!((half[2], half[3], half[5], half[7]), (50, 100, 70, 0x20));
+        assert_eq!((half[0], half[10]), (game[0], 7), "the triggers stay the game's");
+
+        let mut routed = game;
+        tune(&mut routed, &Wishes { vibration: 1.5, audio: Some(audio), route: true });
+        assert_eq!((routed[2], routed[3], routed[7]), (150, 255, 0x30));
+
+        let mut still = game;
+        tune(&mut still, &Wishes { vibration: 0.0, audio: None, route: false });
+        assert_eq!((still[0] & 0x03, still[5]), (0, 0x64));
     }
 
     #[test]

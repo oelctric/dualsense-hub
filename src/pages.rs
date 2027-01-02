@@ -327,6 +327,16 @@ impl App {
         }
     }
 
+    /// Says why nothing on a page does anything while a game has the controller.
+    fn hands_off_note(&mut self, x: f32, y: f32, w: f32, what: &str, rest: &str, out: &mut Vec<Action>) -> f32 {
+        if !self.view.hands_off {
+            return 0.0;
+        }
+        let who = self.view.ps5_game.as_deref().unwrap_or("the game");
+        let text = format!("Hands off is on, so {who} controls the {what}. {rest}");
+        card(&mut self.ui, x, y, w, "", vec![Item::Note(text)], out)
+    }
+
     fn errors(&mut self, x: f32, y: f32, w: f32) -> f32 {
         let th = self.ui.theme;
         let mut used = 0.0;
@@ -374,7 +384,8 @@ impl App {
     fn triggers_page(&mut self, x: f32, y: f32, w: f32, out: &mut Vec<Action>) -> f32 {
         let quick: Vec<(&'static str, &str, bool, Action)> =
             presets().into_iter().map(|(name, change)| (name, name, true, Action::Set(change))).collect();
-        let mut used = card(&mut self.ui, x, y, w, "Quick set", vec![Item::Buttons(quick)], out);
+        let mut used = self.hands_off_note(x, y, w, "triggers", "Only Force works until it's off.", out);
+        used += card(&mut self.ui, x, y + used, w, "Quick set", vec![Item::Buttons(quick)], out);
 
         let two = w >= 600.0;
         let each = if two { (w - 16.0) / 2.0 } else { w };
@@ -459,7 +470,8 @@ impl App {
             self.ui.animating = true;
         }
         let preview = vec![Item::Custom(230.0, Box::new(move |ui, r, _| pad::draw(ui, r.inset(10.0), state, colour, dots)))];
-        let mut used = card(&mut self.ui, x, y, w, "", preview, out);
+        let mut used = self.hands_off_note(x, y, w, "lights", "Changes here show once it's off.", out);
+        used += card(&mut self.ui, x, y + used, w, "", preview, out);
 
         let hsv = match self.hsv {
             Some((rgb, hsv)) if rgb == cfg.lightbar => hsv,
@@ -585,7 +597,7 @@ impl App {
         let percent = |key: &'static str, label, value: u8| {
             slider(key, label, value as f32, (0.0, 100.0, 1.0), format!("{value}%"))
         };
-        let sound = vec![
+        let mut sound = vec![
             Item::Choice {
                 key: "audio_route",
                 label: "Sound goes to",
@@ -598,22 +610,59 @@ impl App {
             switch("headphone_takeover", "Headphones replace the TV", "Plugged into the controller, they get the PC's sound. Wireless needs the switch above.", cfg.headphone_takeover),
             switch("bt_speaker", "TV and controller speaker together", "The controller plays along with your normal speakers. Bluetooth only.", cfg.bt_speaker),
         ];
+        if cfg.bt_speaker {
+            sound.push(Item::Choice {
+                key: "bt_speaker_all",
+                label: "Controller plays",
+                options: vec![("Game only", json!(false)), ("Everything", json!(true))],
+                current: json!(cfg.bt_speaker_all),
+            });
+            if !cfg.bt_speaker_all {
+                sound.push(Item::Note(match &self.view.game {
+                    Some(game) => format!("Game: {game}. Other programs stay on your speakers."),
+                    None if self.view.maybe.is_empty() => "No game is running, so the controller is quiet.".into(),
+                    None => "No game found, so the controller is quiet. If one of these is your game, click it:".into(),
+                }));
+                const KEYS: [&str; 4] = ["pick-0", "pick-1", "pick-2", "pick-3"];
+                let maybe = KEYS.into_iter().zip(&self.view.maybe).map(|(key, (file, name))| {
+                    let games: Vec<&String> = cfg.games.iter().chain([file]).collect();
+                    (key, name.as_str(), true, Action::Set(json!({ "games": games })))
+                });
+                let maybe: Vec<_> = maybe.collect();
+                if !maybe.is_empty() {
+                    sound.push(Item::Buttons(maybe));
+                }
+                if !cfg.games.is_empty() {
+                    sound.push(Item::Note(format!("Games you picked: {}.", cfg.games.join(", "))));
+                    sound.push(Item::Buttons(vec![("unpick", "Forget picked games", true, Action::Set(json!({ "games": [] })))]));
+                }
+            }
+        }
         used += card(&mut self.ui, x, y + used, w, "Sound", sound, out);
 
         let times = |v: f32| format!("{v:.1}×");
-        let shake = vec![
-            slider("rumble_strength", "Game rumble", cfg.rumble_strength, (0.0, 1.5, 0.1), times(cfg.rumble_strength)),
-            Item::Choice {
-                key: "motor_power",
-                label: "Rumble power",
-                options: vec![("Full", json!(0)), ("Medium", json!(3)), ("Light", json!(6))],
-                current: json!(cfg.motor_power),
-            },
-            switch("sound_haptics", "Feel any game or music", "Turns the PC's bass into HD haptics.", cfg.sound_haptics),
-            slider("haptics_gain", "Haptic strength", cfg.haptics_gain, (0.2, 6.0, 0.2), times(cfg.haptics_gain)),
+        let hands_off = self.view.hands_off;
+        let mut shake = vec![
+            slider("rumble_strength", "Game vibration", cfg.rumble_strength, (0.0, 1.5, 0.1), times(cfg.rumble_strength)),
+            Item::Note(if self.view.direct && !self.view.xbox_on {
+                "The vibration games send. On this connection it can be turned down, but not above 1×.".into()
+            } else {
+                "The vibration games send.".into()
+            }),
+            switch(
+                "sound_haptics",
+                "Feel any game or music",
+                if hands_off { "Paused while Hands off is on: the game does its own vibration." } else { "Turns bass in the sound into vibration." },
+                cfg.sound_haptics,
+            ),
+        ];
+        if cfg.sound_haptics {
+            shake.push(slider("haptics_gain", "Bass vibration", cfg.haptics_gain, (0.2, 6.0, 0.2), times(cfg.haptics_gain)));
+        }
+        shake.extend([
             switch("haptic_filter", "Soften HD haptics", "The controller's own filter.", cfg.haptic_filter),
             switch("audio_exclusive", "Lowest delay", "Untick if the sound crackles. Over USB the app keeps the controller speaker to itself.", cfg.audio_exclusive),
-        ];
+        ]);
         top + used + card(&mut self.ui, x, y + used, w, "Vibration", shake, out)
     }
 

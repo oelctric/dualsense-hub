@@ -48,11 +48,15 @@ pub struct Config {
     pub lightbar: [u8; 3],
     pub player_leds: u8,
     pub led_brightness: u8,
+    /// How strong everything games send feels: rumble and HD haptics.
     pub rumble_strength: f32,
-    pub motor_power: u8,
     pub mute_button: bool,
     pub haptic_filter: bool,
     pub bt_speaker: bool,
+    /// That plays every program, not just the game.
+    pub bt_speaker_all: bool,
+    /// Programs you said are games (file names, lower case).
+    pub games: Vec<String>,
     /// Headphones plugged into the controller become the PC's speaker.
     pub headphone_takeover: bool,
     pub audio_route: String,
@@ -89,10 +93,11 @@ impl Default for Config {
             player_leds: AUTO_DOTS,
             led_brightness: 0,
             rumble_strength: 1.0,
-            motor_power: 0,
             mute_button: true,
             haptic_filter: false,
             bt_speaker: false,
+            bt_speaker_all: false,
+            games: Vec::new(),
             audio_route: "auto".into(),
             volume: 80,
             mic_volume: 100,
@@ -114,10 +119,10 @@ fn check(key: &str, value: &Value) -> Option<Value> {
     let choice = |options: &[&str]| value.as_str().filter(|v| options.contains(v)).map(|v| json!(v));
     match key {
         "release" | "check_updates" | "auto_release" | "xbox" | "hide_real" | "dsx_server" | "touch_mouse" | "mute_button" | "mic_cleanup"
-        | "sound_haptics" | "audio_exclusive" | "haptic_filter" | "bt_speaker" | "virtual_usb" | "headphone_takeover" => value.as_bool().map(|b| json!(b)),
+        | "sound_haptics" | "audio_exclusive" | "haptic_filter" | "bt_speaker" | "bt_speaker_all" | "virtual_usb" | "headphone_takeover" => value.as_bool().map(|b| json!(b)),
         "touch_sensitivity" | "gyro_sensitivity" => number(0.2, 4.0, false),
         "l2_threshold" | "r2_threshold" => number(0.0, 250.0, true),
-        "trigger_power" | "motor_power" => number(0.0, 7.0, true),
+        "trigger_power" => number(0.0, 7.0, true),
         "player_leds" => number(0.0, AUTO_DOTS as f64, true),
         "led_brightness" => number(0.0, 2.0, true),
         "rumble_strength" => number(0.0, 1.5, false),
@@ -126,6 +131,10 @@ fn check(key: &str, value: &Value) -> Option<Value> {
         "gyro_mode" => choice(&["off", "while_l2", "while_touch", "always"]),
         "lightbar_mode" => choice(&["player", "solid", "battery", "rainbow", "off"]),
         "audio_route" => choice(&["auto", "speaker", "headphones", "leave"]),
+        "games" => {
+            let names = value.as_array()?.iter().filter_map(Value::as_str).map(str::to_lowercase);
+            Some(names.filter(|n| !n.is_empty() && n.len() < 260).take(50).collect())
+        }
         "lightbar" => {
             let c = value.as_array()?;
             let byte = |i: usize| Some(c.get(i)?.as_f64()?.clamp(0.0, 255.0) as u8);
@@ -158,6 +167,11 @@ impl Config {
                 all[key] = ok;
             }
         }
+        // They also had "Rumble power", in steps of an eighth, beside the strength.
+        if let Some(less) = changes["motor_power"].as_f64() {
+            let strength = all["rumble_strength"].as_f64().unwrap_or(1.0);
+            all["rumble_strength"] = json!(strength * (1.0 - less.clamp(0.0, 7.0) / 8.0));
+        }
         serde_json::from_value(all).unwrap_or_else(|_| self.clone())
     }
 }
@@ -170,6 +184,19 @@ mod tests {
     fn an_old_speaker_volume_carries_over() {
         let old = Config::default().updated(&json!({"speaker_volume": 35, "headphone_volume": 90}));
         assert_eq!(old.volume, 35);
+    }
+
+    #[test]
+    fn an_old_rumble_power_becomes_part_of_the_strength() {
+        let old = Config::default().updated(&json!({"rumble_strength": 1.2, "motor_power": 6}));
+        assert!((old.rumble_strength - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn picked_games_are_kept_as_plain_names() {
+        let c = Config::default().updated(&json!({"games": ["MyGame.exe", "", 5]}));
+        assert_eq!(c.games, ["mygame.exe"]);
+        assert_eq!(c.updated(&json!({"games": "x"})).games, ["mygame.exe"]);
     }
 
     #[test]

@@ -6,21 +6,24 @@
 //! the controller's USB driver signals its event about 5 ms late at every buffer
 //! size (measured), but drains a steady 3 ms at a time.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::core::{w, IUnknown, Interface, GUID, HRESULT, PCWSTR};
+use windows::core::{implement, w, IUnknown, Interface, Ref, GUID, HRESULT, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::VT_BLOB;
 
 use crate::bridge::Bridge;
 use crate::bt_audio;
@@ -241,6 +244,29 @@ pub fn controller(flow: EDataFlow, container: Option<&str>) -> Result<IMMDevice>
     matches.into_iter().next().ok_or_else(|| "controller audio not found (it needs a USB cable)".into())
 }
 
+/// The programs (process IDs) that play sound on any speaker, or did a moment ago.
+pub fn programs_with_sound() -> Result<HashSet<u32>> {
+    let mut found = HashSet::new();
+    unsafe {
+        let list = win(enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE), "list devices")?;
+        for i in 0..win(list.GetCount(), "count devices")? {
+            let sessions = list
+                .Item(i)
+                .and_then(|device| device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+                .and_then(|manager| manager.GetSessionEnumerator());
+            let Ok(sessions) = sessions else { continue };
+            for n in 0..sessions.GetCount().unwrap_or(0) {
+                let session = sessions.GetSession(n).and_then(|s| s.cast::<IAudioSessionControl2>());
+                let Ok(session) = session else { continue };
+                if session.GetState().is_ok_and(|state| state != AudioSessionStateExpired) {
+                    found.extend(session.GetProcessId().ok().filter(|&id| id != 0));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub fn default_output() -> Result<IMMDevice> {
     unsafe { win(enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole), "default speakers") }
 }
@@ -320,6 +346,26 @@ fn exclusive_format() -> WAVEFORMATEXTENSIBLE {
     f.dwChannelMask = 0x33; // front left/right, back left/right
     f.SubFormat = windows::core::GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71); // PCM
     f
+}
+
+/// What a recording of one program comes in: 48 kHz floats, front and back pairs.
+fn program_format() -> WAVEFORMATEXTENSIBLE {
+    let mut f = exclusive_format();
+    f.Format.wBitsPerSample = 32;
+    f.Format.nBlockAlign = 16;
+    f.Format.nAvgBytesPerSec = RATE * 16;
+    f.Samples.wValidBitsPerSample = 32;
+    f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    f
+}
+
+/// Says when Windows has finished opening a recording of one program.
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Opened(Arc<Event>);
+impl IActivateAudioInterfaceCompletionHandler_Impl for Opened_Impl {
+    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        unsafe { SetEvent(self.0 .0) }
+    }
 }
 
 /// Skip Windows' effects processing (it adds delay). Not every device allows it.
@@ -505,6 +551,57 @@ impl Capture {
         }
     }
 
+    /// Record one program, and the programs it started, whichever speaker it
+    /// uses and however loud that is. Needs Windows 10 version 2004.
+    fn of_program(id: u32) -> Result<Capture> {
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: id,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // Borrows `params`, so it must never free it: no Drop.
+        let mut wrapped = ManuallyDrop::new(PROPVARIANT::default());
+        let format = program_format();
+        unsafe {
+            let inner = &mut *wrapped.Anonymous.Anonymous;
+            inner.vt = VT_BLOB;
+            inner.Anonymous.blob =
+                BLOB { cbSize: size_of_val(&params) as u32, pBlobData: std::ptr::from_mut(&mut params).cast() };
+            let done = Arc::new(Event::new()?);
+            let handler: IActivateAudioInterfaceCompletionHandler = Opened(done.clone()).into();
+            let opening = win(
+                ActivateAudioInterfaceAsync(
+                    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                    &IAudioClient::IID,
+                    Some(&*wrapped),
+                    &handler,
+                ),
+                "record the game",
+            )?;
+            if !done.wait(3000) {
+                // Windows may still be reading them.
+                std::mem::forget((params, wrapped));
+                return Err("record the game: no answer from Windows".into());
+            }
+            let (mut result, mut client) = (HRESULT(0), None);
+            win(opening.GetActivateResult(&mut result, &mut client), "record the game")?;
+            win(result.ok(), "record the game")?;
+            let client: IAudioClient = win(client.ok_or_else(windows::core::Error::empty).and_then(|c| c.cast()), "record the game")?;
+            let pointer = &format as *const _ as *const WAVEFORMATEX;
+            win(
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, pointer, None),
+                "record the game",
+            )?;
+            let service = win(client.GetService::<IAudioCaptureClient>(), "capture service")?;
+            win(client.Start(), "start capture")?;
+            Ok(Capture { client, service, channels: 4, rate: RATE })
+        }
+    }
+
     /// Polled every millisecond, like exclusive output, so no late wake-ups.
     fn pump(&self, mut take: impl FnMut(&[f32], usize)) -> Result<()> {
         thread::sleep(std::time::Duration::from_millis(1));
@@ -673,11 +770,13 @@ pub struct Route {
     pub haptics: bool,
     pub speaker: bool,   // Bluetooth only: over USB, Windows has a speaker device
     pub exclusive: bool, // the "Lowest delay" switch
+    /// Take only this program's sound (a process ID), not the whole PC's.
+    pub program: Option<u32>,
     /// Which pretend controller to hand the sound to, so a new one restarts this.
     pub bridge: Option<usize>,
 }
 
-/// Whatever the PC plays, sent on to the controller: bass to the haptic
+/// Whatever the PC or one game plays, sent on to the controller: bass to the haptic
 /// actuators and, over Bluetooth, everything to its speaker.
 pub struct SoundHaptics {
     shared: Arc<HapticShared>,
@@ -757,23 +856,32 @@ impl SoundHaptics {
             Ok(())
         }));
 
-        // Input: record the PC's speakers, keep the bass.
+        // Input: record the PC's speakers or just the game, keep the bass.
         let ready = ready_tx;
         let input = spawn(Box::new(move |shared| {
             let device = default_output()?;
             // A silent stream with the smallest period makes the Windows mixer
             // run that fast, so the recording below arrives in small pieces.
-            let pacer = Render::shared(&device).ok();
+            // (One program's sound always comes in pieces of 10 ms.)
+            let pacer = route.program.is_none().then(|| Render::shared(&device).ok()).flatten();
             if let Some(p) = &pacer {
                 p.start()?;
             }
-            let capture = match Capture::open(&device, true) {
+            let opened = match route.program {
+                Some(id) => Capture::of_program(id),
+                None => Capture::open(&device, true),
+            };
+            let capture = match opened {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = ready.send(Err(e.clone()));
                     return Err(e);
                 }
             };
+            // What a game plays to the pretend controller is in the recording too, with
+            // its vibration in the back pair. That must not turn into sound; otherwise
+            // the back pair is surround sound worth hearing.
+            let surround = route.program.is_some() && route.bridge.is_none();
             let _ = ready.send(Ok(pacer.as_ref().map_or(10.0, Render::period_ms)));
             let capture_rate = capture.rate;
             let mut low = LowPass::new(160.0, capture.rate);
@@ -784,7 +892,12 @@ impl SoundHaptics {
                 if std::time::Instant::now() >= look_at {
                     look_at = std::time::Instant::now() + std::time::Duration::from_millis(200);
                     // Headphones are left as they were: they sit right on your ears.
-                    loud = if shared.headphones.load(Ordering::Relaxed) { 1.0 } else { volume.make_up() };
+                    // One program is recorded before the Windows volume, so there it is the reverse.
+                    loud = match (route.program, shared.headphones.load(Ordering::Relaxed)) {
+                        (None, true) | (Some(_), false) => 1.0,
+                        (None, false) => volume.make_up(),
+                        (Some(_), true) => 1.0 / volume.make_up(),
+                    };
                 }
                 if let Some(p) = &pacer {
                     p.top_up(&mut |_, _| {})?;
@@ -794,7 +907,10 @@ impl SoundHaptics {
                     let chunk = data.len() / channels * RATE as usize / capture_rate as usize;
                     shared.packet.fetch_max(chunk as u32, Ordering::Relaxed);
                     for frame in data.chunks(channels) {
-                        let stereo = [frame[0], frame[(channels > 1) as usize]];
+                        let mut stereo = [frame[0], frame[(channels > 1) as usize]];
+                        if surround {
+                            (stereo[0], stereo[1]) = (stereo[0] + frame[2], stereo[1] + frame[3]);
+                        }
                         let bass = low.apply(stereo);
                         let heard = stereo.map(|v| (v * loud).clamp(-1.0, 1.0));
                         resample.push([heard[0], heard[1], bass[0], bass[1]], |s| ring.push_back(s));
@@ -1027,6 +1143,58 @@ mod tests {
         assert_eq!(make_up(0.0), 1.0);
         assert!((make_up(-20.0) - 10.0).abs() < 0.01);
         assert_eq!(make_up(-96.0), 32.0);
+    }
+
+    /// Plays a very faint tone here and records this program alone.
+    #[test]
+    #[ignore]
+    fn records_one_program_only() {
+        init_thread(true);
+        let strength = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt();
+        for (label, device) in [("default", default_output()), ("controller", controller(eRender, None))] {
+            let Ok(device) = device else { continue };
+            let render = Render::shared(&device).unwrap();
+            render.start().unwrap();
+            println!("{label}: {} ch, make-up {}", render.channels, SpeakerVolume::of(&device).make_up());
+            // DS5_PID = a running game to listen to.
+            let other = std::env::var("DS5_PID").ok().and_then(|id| id.parse().ok()).unwrap_or(4);
+            for (who, id) in [("me", std::process::id()), ("another", other)] {
+                for used in [0, 2] {
+                    let capture = match Capture::of_program(id) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            println!("  {who}: {e}");
+                            continue;
+                        }
+                    };
+                    let (mut heard, mut chunks, mut at) = (vec![Vec::new(); 4], Vec::new(), 0u32);
+                    let end = std::time::Instant::now() + std::time::Duration::from_millis(800);
+                    while std::time::Instant::now() < end {
+                        render
+                            .top_up(&mut |out, channels| {
+                                for f in out.chunks_mut(channels) {
+                                    let v = 0.002 * (std::f32::consts::TAU * 1000.0 * at as f32 / 48_000.0).sin();
+                                    at += 1;
+                                    for c in used..(used + 2).min(channels) {
+                                        f[c] = v;
+                                    }
+                                }
+                            })
+                            .unwrap();
+                        capture
+                            .pump(|data, channels| {
+                                chunks.push(data.len() / channels);
+                                for f in data.chunks(channels) {
+                                    (0..4).for_each(|c| heard[c].push(f[c]));
+                                }
+                            })
+                            .unwrap();
+                    }
+                    let levels: Vec<f32> = heard.iter().map(|h| strength(&h[h.len() / 2..]) * 2f32.sqrt()).collect();
+                    println!("  {who}, tone on {used}+: {levels:.5?}, {} chunks of {:?}", chunks.len(), chunks.last());
+                }
+            }
+        }
     }
 
     #[test]

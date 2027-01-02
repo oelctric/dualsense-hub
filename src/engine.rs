@@ -81,6 +81,12 @@ pub struct View {
     pub update: update::State,
     /// The game that switched hands off on by itself.
     pub ps5_game: Option<String>,
+    /// The game being played, whose sound the controller can play.
+    pub game: Option<String>,
+    /// Programs to choose from when none was recognised: (file name, name).
+    pub maybe: Vec<(String, String)>,
+    /// A cable or plain Bluetooth: games reach the controller past the app.
+    pub direct: bool,
     pub dsx_on: bool,
     pub dsx_active: bool,
     pub mods: Vec<&'static str>,
@@ -96,11 +102,11 @@ impl View {
     pub fn summary(&self) -> String {
         let battery = self.state.map(|s| (s.battery, s.charge, s.headphones, s.headset_mic, self.muted));
         format!(
-            "{:?}|{}{:?}|{}|{:?}|{:?}|{}{}{}{}{}{}|{:?}|{:?}|{}{:?}{:?}",
+            "{:?}|{}{:?}|{}|{:?}|{:?}|{}{}{}{}{}{}|{:?}|{:?}|{}{:?}{:?}{:?}{}{:?}",
             battery, self.player, self.players, self.link, self.errors, self.mods, self.busy,
             self.xbox_on, self.hidden, self.dsx_on, self.dsx_active, self.autostart, self.haptics_ms,
             serde_json::to_string(&self.cfg),
-            self.hands_off, self.ps5_game, self.update
+            self.hands_off, self.ps5_game, self.update, self.game, self.direct, self.maybe
         )
     }
 }
@@ -160,8 +166,8 @@ pub struct Shared {
     pub update: Mutex<update::State>,
     /// The version already mentioned by the clock.
     announced: Mutex<String>,
-    /// The running game that drives the controller itself, if any.
-    ps5_game: Mutex<Option<String>>,
+    /// The running game, and whether it drives the controller itself.
+    seen: Mutex<games::Seen>,
     /// Paths of the controllers Windows currently lists.
     present: Mutex<Vec<CString>>,
     /// The pretend wired controller, while one is plugged in.
@@ -216,7 +222,7 @@ impl Shared {
             selected: Default::default(),
             update: Default::default(),
             announced: Default::default(),
-            ps5_game: Default::default(),
+            seen: Default::default(),
             present: Default::default(),
             bridge: Default::default(),
             takeover: Default::default(),
@@ -236,18 +242,21 @@ impl Shared {
         lock(&self.cfg).clone()
     }
 
-    /// Sending nothing: switched by hand, or a game with its own PS5 support is running.
+    /// Leaving the controller to the game: switched by hand, or a game with its
+    /// own PS5 support is running. Volume and vibration strength still count.
     pub fn hands_off(&self, cfg: &Config) -> bool {
-        cfg.release || (cfg.auto_release && lock(&self.ps5_game).is_some())
+        cfg.release || (cfg.auto_release && lock(&self.seen).ps5.is_some())
     }
 
     fn watch_games(&self) {
+        audio::init_thread(false);
         let mut watcher = games::Watcher::default();
         while self.running.load(Ordering::Relaxed) {
-            let game = watcher.look();
-            let mut now = lock(&self.ps5_game);
-            if *now != game {
-                *now = game;
+            let cfg = self.config();
+            let seen = watcher.look(&cfg.games, cfg.bt_speaker && !cfg.bt_speaker_all);
+            let mut now = lock(&self.seen);
+            if *now != seen {
+                *now = seen;
                 self.wake.signal();
             }
             drop(now);
@@ -372,6 +381,7 @@ impl Shared {
             .enumerate()
             .filter_map(|(i, p)| Some((i, p.as_ref()?.state?.battery)))
             .collect();
+        let seen = lock(&self.seen).clone();
         let text = |key: &str| pad.and_then(|p| p.info[key].as_str()).unwrap_or_default().to_string();
         let state = pad.and_then(|p| p.state);
         let lightbar = match pad {
@@ -403,7 +413,10 @@ impl Shared {
             hidden: live.hidden,
             hands_off: self.hands_off(&cfg),
             update: lock(&self.update).clone(),
-            ps5_game: cfg.auto_release.then(|| lock(&self.ps5_game).clone()).flatten(),
+            ps5_game: cfg.auto_release.then(|| lock(&self.seen).ps5.clone()).flatten(),
+            game: seen.game.map(|g| g.1),
+            maybe: seen.maybe,
+            direct: pad.is_some_and(|p| self.bridge_for(&p.path).is_none()),
             dsx_on: live.dsx_on,
             dsx_active,
             mods,
@@ -657,12 +670,16 @@ impl Player {
         // Are this controller's headphones the PC's speaker right now?
         let has_sound = lock(&self.shared.takeover).as_ref() == Some(&self.path);
         let bridge = self.shared.bridge_for(&self.path).filter(|_| bluetooth);
+        // (Copying the controller's own sound back to it would only echo.)
+        let speaker = bluetooth && cfg.bt_speaker && !audio::default_is_controller();
+        // With only the game's sound wanted, there is nothing to hear until one runs.
+        let game = lock(&self.shared.seen).game.as_ref().map(|g| g.0).filter(|_| speaker && !cfg.bt_speaker_all);
         let route = audio::Route {
             bluetooth,
             // In Hands off the game drives the vibration; the speaker still plays along.
             haptics: cfg.sound_haptics && active,
-            // (Copying the controller's own sound back to it would only echo.)
-            speaker: bluetooth && cfg.bt_speaker && !audio::default_is_controller(),
+            speaker: speaker && (cfg.bt_speaker_all || game.is_some()),
+            program: game,
             // Taking the sound card for ourselves would silence the headphones.
             exclusive: cfg.audio_exclusive && !has_sound,
             bridge: bridge.as_ref().map(|b| Arc::as_ptr(b) as usize),
@@ -736,17 +753,49 @@ impl Player {
         p::PLAYER_LEDS[player_dots(cfg, self.number).min(5) as usize]
     }
 
+    /// The "Game vibration" strength as (the controller's own reduction, what to
+    /// multiply rumble by). Where games reach the controller past the app, only
+    /// the controller itself can weaken what they send.
+    fn vibration(&self, cfg: &Config) -> (u8, f32) {
+        let through_us = self.xbox.is_some() || self.shared.bridge_for(&self.path).is_some();
+        split_strength(cfg.rumble_strength, through_us)
+    }
+
+    /// What goes out in Hands off: lights once, triggers limp, and the settings
+    /// that go for games too.
+    fn hands_off_output(&self, cfg: &Config, state: &State) -> [u8; p::COMMON_LEN] {
+        let mut packed = Output {
+            lightbar: self.lightbar(cfg, &Override::default(), state),
+            player_leds: self.dot_mask(cfg),
+            audio: audio_settings(cfg, state.headphones),
+            motor_power: self.vibration(cfg).0,
+            trigger_power: cfg.trigger_power,
+            haptic_filter: cfg.haptic_filter,
+            ..Default::default()
+        }
+        .common();
+        // Speaker or headphones is the game's choice, unless you made one, or the
+        // speaker plays along and must stay on.
+        let playing_along = self.pad.bluetooth && cfg.bt_speaker;
+        if !playing_along && !chose_route(cfg) && !cfg.mic_cleanup {
+            packed[0] &= !0x80;
+            packed[1] &= !0x80;
+        }
+        packed
+    }
+
     fn build_output(&self, cfg: &Config, state: &State, muted: bool) -> Output {
         let over = lock(&self.shared.over)[self.number];
         let test = *lock(&self.shared.test);
         let test = if test.player == self.number { test } else { TestOutput::default() };
         let rumble = self.rumble.load(Ordering::Relaxed);
-        let scale = |v: u32| (v as f32 * cfg.rumble_strength).min(255.0) as u8;
-        let (left, right) = test.rumble.unwrap_or((scale(rumble >> 8), scale(rumble & 0xFF)));
+        let (motor_power, strength) = self.vibration(cfg);
+        let scale = |v: u8| (v as f32 * strength).min(255.0) as u8;
+        let (left, right) = test.rumble.unwrap_or(((rumble >> 8) as u8, rumble as u8));
         let audio = audio_settings(cfg, state.headphones);
         Output {
-            rumble_left: left,
-            rumble_right: right,
+            rumble_left: scale(left),
+            rumble_right: scale(right),
             l2: over.l2.unwrap_or_else(|| cfg.l2.block()),
             r2: over.r2.unwrap_or_else(|| cfg.r2.block()),
             lightbar: test.lightbar.unwrap_or_else(|| self.lightbar(cfg, &over, state)),
@@ -755,7 +804,7 @@ impl Player {
             mute_led: over.mute_led.unwrap_or(muted as u8),
             mic_mute: muted,
             audio,
-            motor_power: cfg.motor_power,
+            motor_power,
             trigger_power: cfg.trigger_power,
             haptic_filter: cfg.haptic_filter,
             light_fade: test.fade,
@@ -772,7 +821,9 @@ impl Player {
         let mut sent_at = Instant::now();
         let mut seen_at = Instant::now();
         let mut apply_at = Instant::now();
-        let (mut mute_was, mut released) = (false, false);
+        let mut mute_was = false;
+        // The settings last sent in Hands off.
+        let mut released: Option<[u8; p::COMMON_LEN]> = None;
 
         let mut report = [0u8; 128];
         while self.shared.running.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
@@ -803,23 +854,30 @@ impl Player {
             seen_at = Instant::now();
             self.shared.publish(self.number, state);
             let cfg = self.shared.config();
+            if let Some(bridge) = &bridge {
+                bridge.set_wishes(bridge::Wishes {
+                    vibration: cfg.rumble_strength,
+                    audio: audio_settings(&cfg, state.headphones),
+                    route: chose_route(&cfg),
+                });
+            }
 
             if self.shared.hands_off(&cfg) {
-                if !released {
-                    released = true;
-                    self.touch.release(&mut system::inject);
-                    let calm = Output {
-                        lightbar: self.lightbar(&cfg, &Override::default(), &state),
-                        player_leds: self.dot_mask(&cfg),
-                        // The speaker still plays along, so it must stay turned up.
-                        audio: audio_settings(&cfg, state.headphones).filter(|_| self.pad.bluetooth && cfg.bt_speaker),
-                        ..Default::default()
-                    };
-                    self.send(calm.common())?;
+                let all = self.hands_off_output(&cfg, &state);
+                let settings = settings_only(&all);
+                if released != Some(settings) {
+                    let mut packed = if released.is_none() { all } else { settings };
+                    if released.replace(settings).is_none() {
+                        self.touch.release(&mut system::inject);
+                    }
+                    if let Some(bridge) = &bridge {
+                        bridge.overlay(&mut packed);
+                    }
+                    self.send(packed)?;
                 }
                 continue;
             }
-            released = false;
+            released = None;
 
             let pressed = state.pressed("mute");
             let mut muted = lock(&self.shared.live).pads[self.number].as_ref().is_some_and(|p| p.muted);
@@ -942,6 +1000,32 @@ fn audio_settings(cfg: &Config, headphones: bool) -> Option<p::Audio> {
             mic_cleanup: cfg.mic_cleanup,
         }
     })
+}
+
+/// Speaker or headphones picked by hand, not left to the controller or the game.
+fn chose_route(cfg: &Config) -> bool {
+    matches!(cfg.audio_route.as_str(), "speaker" | "headphones")
+}
+
+/// Split a vibration strength into the controller's own reduction (eighths off)
+/// and what is left to multiply by. The first also weakens what we never see.
+fn split_strength(strength: f32, through_us: bool) -> (u8, f32) {
+    if through_us || strength >= 1.0 {
+        return (0, strength);
+    }
+    let less = ((1.0 - strength) * 8.0).round().clamp(0.0, 7.0);
+    (less as u8, strength / (1.0 - less / 8.0))
+}
+
+/// Of a whole report, only volume, sound routing and strength: no lights,
+/// triggers or rumble, which are the game's in Hands off.
+fn settings_only(report: &[u8; p::COMMON_LEN]) -> [u8; p::COMMON_LEN] {
+    let mut kept = [0; p::COMMON_LEN];
+    (kept[0], kept[1]) = (report[0] & 0xF0, report[1] & 0xE0);
+    kept[4..8].copy_from_slice(&report[4..8]);
+    kept[36..38].copy_from_slice(&report[36..38]);
+    kept[39] = report[39];
+    kept
 }
 
 struct Manager {
@@ -1163,7 +1247,7 @@ impl Manager {
             self.shared.error(APP, "usb", None);
         }
         // Once no game with its own support is left, its lights and triggers go too.
-        let game = lock(&self.shared.ps5_game).is_some();
+        let game = lock(&self.shared.seen).ps5.is_some();
         let bridge = lock(&self.shared.bridge).clone();
         if let Some(bridge) = &bridge {
             bridge.set_lowest_delay(lowest_delay);
@@ -1316,6 +1400,31 @@ mod tests {
             slots[i] = Some((mac.to_string(), bluetooth));
         }
         slots
+    }
+
+    #[test]
+    fn hands_off_sends_settings_but_no_lights_or_triggers() {
+        let cfg = Config { volume: 50, ..Config::default() };
+        let full = Output { audio: audio_settings(&cfg, false), motor_power: 3, trigger_power: 2, ..Default::default() };
+        let kept = settings_only(&full.common());
+        assert_eq!((kept[0], kept[1], kept[38]), (0xF0, 0xE0, 0));
+        assert_eq!((kept[5], kept[36]), (full.audio.unwrap().speaker_volume, 0x23));
+        let louder = Config { volume: 60, ..cfg };
+        let louder = Output { audio: audio_settings(&louder, false), ..full };
+        assert_ne!(settings_only(&louder.common()), kept, "a moved slider is sent");
+        let recoloured = Output { lightbar: [1, 2, 3], ..full };
+        assert_eq!(settings_only(&recoloured.common()), kept);
+    }
+
+    #[test]
+    fn vibration_strength_is_applied_once() {
+        assert_eq!(split_strength(0.5, true), (0, 0.5));
+        assert_eq!(split_strength(1.5, false), (0, 1.5));
+        for tenth in 0..10 {
+            let strength = tenth as f32 / 10.0;
+            let (less, rest) = split_strength(strength, false);
+            assert!((rest * (1.0 - less as f32 / 8.0) - strength).abs() < 1e-5, "{strength}");
+        }
     }
 
     #[test]
